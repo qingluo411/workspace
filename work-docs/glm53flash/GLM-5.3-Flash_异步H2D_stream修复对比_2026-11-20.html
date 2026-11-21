@@ -29,7 +29,7 @@
 html,body{margin:0;background:var(--paper);color:var(--ink)}
 body{font:15px/1.5 var(--sans);padding:26px}
 @page{size:A3 landscape;margin:0}
-.page{width:1548px;min-height:1540px;margin:0 auto;background:
+.page{width:1548px;min-height:1730px;margin:0 auto;background:
   linear-gradient(rgba(23,45,52,.025) 1px,transparent 1px),
   linear-gradient(90deg,rgba(23,45,52,.025) 1px,transparent 1px),
   var(--paper);
@@ -120,6 +120,14 @@ h1{font-size:43px;line-height:1.15;letter-spacing:-.045em;margin:9px 0 9px;font-
 .decision b{font-size:13px;color:#075e59;white-space:nowrap}
 .decision span{font-size:11px;line-height:1.45;color:#255d59}
 .decision .mono{white-space:nowrap}
+.async-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.async-card{background:var(--white);border:1px solid var(--line);border-radius:7px;padding:11px 13px;min-height:170px}
+.async-card h3{font-size:13px;margin:0 0 6px;color:#31494f}
+.async-tag{display:inline-block;font:9px/1.2 var(--mono);letter-spacing:.06em;padding:3px 6px;border-radius:3px;margin-bottom:6px}
+.async-tag.keep{background:var(--teal-soft);color:var(--teal)} .async-tag.skip{background:var(--amber-soft);color:#6e4a0c}
+.async-card p{font-size:10.5px;line-height:1.45;color:#5b6e70;margin:6px 0 0}
+.async-strip{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:10px;padding:9px 14px;border:1px solid #b6dbd1;background:var(--teal-soft);border-radius:6px;color:#255d59;font-size:11px;line-height:1.45}
+.async-strip b{white-space:nowrap;color:#075e59}
 .fact{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px}
 .fact div{background:rgba(255,253,247,.75);border:1px solid var(--line);border-radius:5px;padding:8px 10px;font-size:10.5px;color:#506367}
 .fact b{display:block;font-size:12px;color:var(--ink);margin-bottom:2px}
@@ -324,6 +332,38 @@ ASYNC_WAIT_WAIT -&gt; while (async_count &gt; 0)</pre>
     <div><b>关键规则</b>DLC current stream 是 thread-local</div>
     <div><b>修复位置</b><span class="mono">pytorch/aten/src/ATen/native/dlc/Copy_cpu.h</span></div>
   </section>
+
+  <section class="section-title">
+    <div><div class="eyebrow">ASYNC SEMANTICS · 两个层面</div><h2>async H2D 不等于 device 上 copy 与计算重叠</h2></div>
+    <div class="meta">host-async：保留<br>device-overlap：本路径无需</div>
+  </section>
+
+  <section class="async-grid">
+    <article class="async-card">
+      <h3>① Host 异步：caller-stream 方案保留</h3>
+      <span class="async-tag keep">copy_ 立即返回 · DMA 仍在设备侧</span>
+      <div class="exp-code">host:
+  copy_(..., non_blocking=True)  -&gt; submit then return
+  host continues CPU work
+
+device S_capture:
+  [H2D DMA] -&gt; [gather] -&gt; [next kernel]</div>
+      <p>`synMemCopyAsync` / `cudaMemcpyAsync` 的“异步”首先是 host 不等待 DMA 完成。host 仍可与 DMA 重叠；同一 stream 上的 gather 必须排在 H2D 后面，这是有意保留的依赖顺序。</p>
+    </article>
+
+    <article class="async-card">
+      <h3>② Device 重叠：需要 copy stream + event</h3>
+      <span class="async-tag skip">本 metadata 路径不做</span>
+      <div class="exp-code">S_copy:
+  [H2D] -&gt; record(E)
+
+S_compute:
+  [unrelated kernel] ... wait(E) -&gt; [consumer]</div>
+      <p>只有 copy 和无关计算位于不同 stream，且依赖 event 时才可能 device overlap。还要求 copy engine 与计算单元可并行，并且 graph capture 中 copy stream 与 event 已正确 join。当前 H2D 紧接 gather 消费，没有可重叠的独立计算。</p>
+    </article>
+  </section>
+
+  <div class="async-strip"><b>准确表述：</b><span>`non_blocking=True` 保证 host-async；不自动保证 device-overlap。caller-stream 保留了前者，刻意放弃后者的复杂度；若未来有大块 H2D 和独立计算，再评估 capture-safe copy stream。</span><span class="mono">same stream = ordered</span></div>
 
   <section class="section-title">
     <div><div class="eyebrow">EVENT DEPENDENCY EXPERIMENT · 2026-11-21</div><h2>copy-stream + event：尝试过，但外部 event 没有进入 capture 依赖</h2></div>
