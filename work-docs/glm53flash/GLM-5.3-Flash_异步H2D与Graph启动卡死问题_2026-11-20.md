@@ -413,7 +413,9 @@ vllm serve /data/models/GLM-5.3-Flash-Mix \
    期间继续使用临时 pinned tensor；这与问题一的修复方向一致。
 6. 若仍可在 gather 前加入极轻量 stream/event 断点，验证 gather launch 前所有 producer
    H2D 是否已完成；不要直接使用会改变 launch 顺序的大量日志作为生产修复。
-7. 保留 `DLC_KPOOL_SLOT_MAPPING_CHECK=1`。关闭校验只会隐藏错误 qsl，已经证实会产生错误输出。
+7. ~~保留 `DLC_KPOOL_SLOT_MAPPING_CHECK=1`。~~ 该结论已在 2026-11-21 修正：host check
+   不是整体功能校验，capture 内 D2H 读取本身不可靠；现在默认关闭，仅在调试 slot mapping
+   数值时显式设为 `1`。详见第 11 节。
 
 ---
 
@@ -1037,4 +1039,39 @@ caller: consumer kernel -> same stream
 该方案 3/3 冷启动通过。event 方案分支保留作后续研究，不作为当前发布候选；若继续
 推进，下一步应先做一个最小 graph capture 测例，单独验证 DLC 外部 event 的
 record/wait 是否会被 capture 并在 replay 中生效。
+
+---
+
+## 11. 2026-11-21：KPool slot mapping check 改为默认关闭
+
+`DLC_KPOOL_SLOT_MAPPING_CHECK` 原本默认开启，用于在 host 侧检查 KPool slot-mapping 的
+metadata。但该检查需要读取 capture 内临时构造的 `starts` 等设备张量，会做 D2H 并读到
+尚未 materialize 的数据，既不是 Pytorch 的整体功能校验，也不适合作为常规启动路径。
+
+现在改为：
+
+```text
+未设置 DLC_KPOOL_SLOT_MAPPING_CHECK        -> 关闭
+DLC_KPOOL_SLOT_MAPPING_CHECK=0 / f / 空值  -> 关闭
+DLC_KPOOL_SLOT_MAPPING_CHECK=1 / true 类值 -> 开启（仅调试）
+```
+
+代码位置：
+
+```text
+pytorch/aten/src/ATen/native/dlc/FusedOps.cpp
+kpool_slot_mapping_checks_enabled()
+```
+
+future 排查 KPool slot mapping 数值问题时，可临时：
+
+```bash
+export DLC_KPOOL_SLOT_MAPPING_CHECK=1
+```
+
+常规服务不再需要显式设置 `DLC_KPOOL_SLOT_MAPPING_CHECK=0`。
+
+验证：不设置该环境变量，使用
+`num_spec=2 + FULL_DECODE_ONLY graph + prefix-cache + async-scheduling + O3`
+启动成功，健康检查 HTTP 200，基础请求 HTTP 200。
 
