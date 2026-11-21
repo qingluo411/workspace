@@ -1,4 +1,23 @@
-# GLM-5.3-Flash 在 vLLM 中的 Prefix Cache 机制、命中现状与 KDA Checkpoint 缺口
+# GLM-5.3-Flash 在 vLLM 中的 Prefix Cache 机制、命中现状与 KDA Checkpoint
+
+最后更新：2026-11-20
+
+> **2026-11-20 最新状态：KDA/Mamba checkpoint 路径已打通。**
+>
+> 当前代码在 DLC + `mamba_cache_mode=align` 下，即使开启 MTP，也会分配
+> `num_prefill_checkpoint_blocks=1`、`prefill_checkpoint_alignment=64`，并走原生
+> `dlc_kda_causal_conv_prefill` / `dlc_kda_chunk_prefill` checkpoint 参数。
+>
+> `MTP=2 + FULL_DECODE_ONLY graph + prefix-cache on + async-scheduling on` 下实测：
+>
+> - 512-token 完全相同 prompt 连续 3 次仍为 0 hit，属于预期：MTP 的 EAGLE block-drop
+>   会把有效边界从 256 再退到 0；
+> - 冷启动 1536-token 完全相同 prompt 连续 3 次，新增命中为 `0 / 1024 / 1024`，
+>   3 次输出 token 完全一致；
+> - 因此“第二、三次 0 hit”不能再直接解释为 checkpoint 路径未生效。
+>
+> 详细实测、代码路径和已知边界见第 12 节。第 4.3、5、7、8 节中关于“MTP 下
+> checkpoint 关闭 / 原生 exporter 尚未接入”的描述属于 2026-11-17 的历史状态。
 
 日期：2026-11-17  
 适用模型：GLM-5.3-Flash-Mix（45 层，34 个 KDA linear-attention 层 + 11 个 sparse MLA 层）  
@@ -779,3 +798,230 @@ batch 下的调度/归约一致性。
 2. no-MTP 4 路并发相同 prompt 有 1/4 输出不同；MTP 4 路并发当前一致。
 3. 根因暂未处理，先保留为 prefix-cache 冷热一致性已知问题；后续修复前不得用
    `512` chunk 或单个 prompt 的 `all_same_tokens=true` 代替完整回归。
+
+---
+
+## 12. 2026-11-20 MTP=2 + graph + prefix-cache + async 命中现状
+
+本节记录当前发布线上 `num_speculative_tokens=2 + FULL_DECODE_ONLY graph +
+prefix-cache on + async-scheduling on` 的实际命中结果，用于修正“重复请求仍然 0 hit
+就是 checkpoint 路径未生效”的误判。
+
+### 12.1 测试配置
+
+代码 HEAD：
+
+```text
+vllm:              d32125aa2bb0
+vllm-cl:           adbb306dc744
+DLC_Custom_Kernel: a276dc22eba2
+```
+
+启动条件：
+
+```bash
+export VLLM_PLUGINS=dlc,dlc_patches
+export DLC_SYN_GRAPH_CACHE=1
+export DLC_SYN_COPY_ASYNC=O0
+export DLCCL_ORDERED_BF16_ALLREDUCE=1
+export DLC_MTP_DRAFTER_CUDAGRAPH=1
+export DLC_MTP_PROPOSER_CUDAGRAPH=1
+export VLLM_USE_DLC_COL_MAJOR_MATMUL=1
+export DLC_KPOOL_SLOT_MAPPING_CHECK=0
+export PYTORCH_DLC_ALLOC_CONF=expandable_segments:True
+
+vllm serve /data/models/GLM-5.3-Flash-Mix \
+  --served-model-name GLM-5.3-Flash-Mix \
+  --language-model-only --dtype bfloat16 \
+  --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 8 \
+  --block-size 256 --tensor-parallel-size 8 --gpu-memory-utilization 0.85 \
+  --trust-remote-code --port 18005 \
+  --enable-prefix-caching --mamba-cache-mode align --async-scheduling \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --kernel-config '{"enable_jit_warmup": false}'
+```
+
+请求均为单请求、`temperature=0`、`max_tokens=8`，每次请求的 prompt token ids
+完全相同。
+
+### 12.2 命中结果
+
+#### 8-token 和 512-token prompt
+
+8-token prompt 小于一个 256-token cache block，不命中是预期行为。
+
+512-token 相同 prompt 连续 3 次仍为 0 hit。该现象同样是预期，原因是 MTP 的
+EAGLE block-drop：有效 checkpoint 位置为
+
+```text
+checkpoint_position = (num_tokens - 1) // 256 * 256
+if drop_eagle_block:
+    checkpoint_position -= 256
+
+512 -> (511 // 256) * 256 - 256 = 0
+```
+
+有效位置为 0 时不会产生可复用的 KDA checkpoint，因此 512-token prompt 连续请求
+也不会出现 hit。这不是 checkpoint 路径没有接入。
+
+#### 冷启动 1536-token prompt
+
+使用此前没有发送过的 1536-token prompt，连续请求 3 次：
+
+| 请求 | prompt tokens | 本次新增命中 | `prefix_cache_hits_total` 累计 |
+|---|---:|---:|---:|
+| 第 1 次 | 1536 | 0 | 1280 -> 1280 |
+| 第 2 次 | 1536 | 1024 | 1280 -> 2304 |
+| 第 3 次 | 1536 | 1024 | 2304 -> 3328 |
+
+三次输出 token 均为：
+
+```text
+[1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043]
+```
+
+对应 metrics 中 `prompt_tokens_by_source_total{source="local_cache_hit"}` 也同步从
+1280 增长到 2304、3328，说明 hit 来自本地 prefix cache，而不是统计口径错误。
+
+1536 prompt 的有效 checkpoint 位置：
+
+```text
+(1535 // 256) * 256 - 256 = 1024
+```
+
+因此第 1 次请求冷算并在 1024 处写出 conv/recurrent checkpoint；第 2、3 次请求均从
+1024-token 边界恢复，命中 1024 token（约 66.7%）。
+
+### 12.3 当前代码路径
+
+#### 12.3.1 KDA spec 分配 checkpoint block
+
+`vllm/vllm/models/glm5next/common/kda.py:204`：
+
+```python
+if (
+    current_platform.device_type != "dlc"
+    or vllm_config.cache_config.mamba_cache_mode != "align"
+):
+    return spec
+
+return replace(
+    spec,
+    num_prefill_checkpoint_blocks=1,
+    prefill_checkpoint_alignment=64,
+)
+```
+
+当前代码不再在 `speculative_config is not None` 时提前返回，因此 MTP target prefill
+也会分配 checkpoint block。
+
+#### 12.3.2 checkpoint 位置和 metadata
+
+- `vllm/vllm/model_executor/layers/mamba/checkpoint.py:79`：当
+  `num_prefill_checkpoint_blocks > 0` 时计算每个 request 的 checkpoint offset 和
+  block-table column。
+- `vllm/vllm/v1/core/sched/scheduler.py:436`：调度器使用同一个
+  `get_mamba_prefill_checkpoint_position()` 和 EAGLE block-drop 规则，保证调度端与
+  backend 端位置一致。
+- checkpoint metadata 最终挂到 `GDNAttentionMetadata.checkpoint`，供 KDA forward 使用。
+
+#### 12.3.3 DLC KDA forward 的原生 checkpoint 调用
+
+`vllm/vllm/models/glm5next/common/kda.py:535` 判断是否走 checkpoint prefill：
+
+```python
+checkpoint_prefill = (
+    checkpoint is not None
+    and self.kda_prefill_backend != "flashkda"
+    and current_platform.device_type == "dlc"
+)
+```
+
+conv 路径在 `kda.py:648` 调用：
+
+```python
+causal_conv1d_fn(
+    ...,
+    checkpoint_offsets=checkpoint.checkpoint_offsets,
+    checkpoint_state=checkpoint_conv_staging,
+)
+```
+
+随后把 staging 中的有效 checkpoint copy 到 conv state pool。
+
+recurrent 路径在 `kda.py:766` 调用：
+
+```python
+chunk_kda_with_fused_gate(
+    ...,
+    checkpoint_offsets=checkpoint.checkpoint_offsets,
+    checkpoint_state=checkpoint_recurrent_staging,
+)
+```
+
+随后通过 `scatter_states()` 写到 recurrent state pool。
+
+对应的 DLC 原生接口位于：
+
+- `vllm-cl/vllm_cl/patch/patch_kda.py:70`：
+  `torch.dlc_kda_causal_conv_prefill(..., checkpoint_offsets, checkpoint_state)`。
+- `vllm-cl/vllm_cl/patch/patch_kda.py:533`：
+  `torch.dlc_kda_chunk_prefill(..., checkpoint_offsets, checkpoint_state)`。
+- `DLC_Custom_Kernel/dlc_kernels/attention/kda/dlc_kda_chunk_prefill.cpp:391`：
+  kernel ABI 明确声明 optional `checkpoint_offsets[B]` 和
+  `checkpoint_state[B, H, Dv, Dk]`。
+
+旧的 Python split fallback：
+
+```text
+vllm/models/glm5next/common/kda.py::_causal_conv1d_with_checkpoint
+vllm/models/glm5next/common/kda.py::_chunk_prefill_with_checkpoint
+```
+
+当前没有调用点，属于历史兼容代码。MTP+graph 路径走的是原生 checkpoint 参数，不是
+host `.cpu().tolist()` 拆分路径。
+
+### 12.4 `enable_mamba_shared_prefix_checkpoint=False` 的含义
+
+metrics 中当前显示：
+
+```text
+enable_mamba_shared_prefix_checkpoint="False"
+```
+
+这是默认配置，不是错误。该开关只用于：
+
+- `mamba_cache_mode=align`；
+- `prefix_match_unit < block_size`；
+- EAGLE/MTP sibling 在亚 block shared-prefix junction 恢复；
+- 需要在该 junction 额外写一个 Mamba checkpoint。
+
+当前使用默认 `prefix_match_unit=block_size=256`，主要依赖 block-aligned
+checkpoint，因此不开启该选项不影响 1024/3584 等 256 对齐命中。
+
+### 12.5 结论与边界
+
+1. KDA/Mamba prefix-cache checkpoint 路径当前正常：能写 checkpoint，也能在后续请求
+   从 checkpoint 恢复并产生非零 hit。
+2. 512-token 重复请求 0 hit 是 MTP EAGLE block-drop 下的有效边界为 0 导致的，
+   不能据此判断 checkpoint 未生效。
+3. 冷启动 1536-token 请求的命中序列为 `0 / 1024 / 1024`，符合
+   `1536 - MTP drop 256 - tail 256 = 1024` 的可复用边界。
+4. 第一次请求必然是冷请求；有效命中长度受 prompt 长度、block size 和 MTP
+   block-drop 共同限制，不应期待短 prompt 或首次请求出现 hit。
+5. 第 11 节记录的 3584/4096 长上下文冷/热输出不一致仍是独立遗留问题。本次 1536
+   简单 prompt 的输出一致，不能替代长上下文冷热一致性回归。
+6. 本轮只覆盖单请求、`max_model_len=4096`。16K/32K/64K、并发、AIME26 以及更长
+   prefix 的命中时序仍需另行验证。
+
+### 12.6 本轮证据文件
+
+```text
+log/repro_async_h2d_20261120/numspec2_graph_prefix_async_on.log
+log/repro_async_h2d_20261120/numspec2_graph_prefix_async_on_smoke.json
+log/repro_async_h2d_20261120/prefix_async_on_baseline_seq/
+log/repro_async_h2d_20261120/prefix_cache_long_probe_512/
+log/repro_async_h2d_20261120/prefix_cache_long_probe_1024/
+log/repro_async_h2d_20261120/prefix_cache_long_probe_1536_cold/
+```

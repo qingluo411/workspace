@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="GLM-5.3-Flash 异步 H2D worker stream 修复前后对比：为什么 O3 下会出现 bad_vld_base，以及 caller-stream guard 如何恢复顺序。">
+<title>GLM-5.3-Flash · 异步 H2D Stream 修复前后</title>
+<style>
+:root{
+  --paper:#f3f1e9;
+  --white:#fffdf7;
+  --ink:#172d34;
+  --muted:#647477;
+  --line:#cfd8d2;
+  --teal:#0a7c75;
+  --teal-soft:#dceee8;
+  --orange:#d95b2b;
+  --orange-soft:#f7e4d7;
+  --red:#a53d32;
+  --red-soft:#f6ddda;
+  --blue:#2c6689;
+  --blue-soft:#dfeaf2;
+  --amber:#b27814;
+  --amber-soft:#f5ead0;
+  --mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
+  --sans:Inter,"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink)}
+body{font:15px/1.5 var(--sans);padding:26px}
+@page{size:A3 landscape;margin:0}
+.page{width:1548px;min-height:1210px;margin:0 auto;background:
+  linear-gradient(rgba(23,45,52,.025) 1px,transparent 1px),
+  linear-gradient(90deg,rgba(23,45,52,.025) 1px,transparent 1px),
+  var(--paper);
+  background-size:34px 34px;padding:34px 38px 26px;position:relative}
+.eyebrow{font:11px/1.4 var(--mono);letter-spacing:.17em;text-transform:uppercase;color:var(--teal)}
+h1{font-size:43px;line-height:1.15;letter-spacing:-.045em;margin:9px 0 9px;font-weight:760}
+.subtitle{font-size:17px;color:#445b60;max-width:1120px;margin:0}
+.head{display:flex;justify-content:space-between;gap:24px;align-items:flex-start}
+.head-right{min-width:330px;display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.metric{background:rgba(255,253,247,.8);border:1px solid var(--line);padding:10px 12px;border-radius:6px}
+.metric b{display:block;font:20px/1.1 var(--mono);color:var(--ink)}
+.metric span{font-size:11px;color:var(--muted)}
+.metrics{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--white);
+  border-radius:99px;padding:5px 11px;font-size:11px;color:#40575b}
+.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--teal)}
+.pill.bad:before{background:var(--red)} .pill.warn:before{background:var(--amber)}
+.compare{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:20px}
+.panel{background:var(--white);border:1px solid var(--line);border-radius:9px;padding:18px 18px 15px;position:relative;overflow:hidden}
+.panel:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px}
+.panel.before:before{background:var(--red)} .panel.after:before{background:var(--teal)}
+.panel-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px}
+.panel h2{font-size:23px;line-height:1.15;letter-spacing:-.025em;margin:0}
+.panel h2 .small{font-size:13px;color:var(--muted);font-weight:500;letter-spacing:0}
+.status{font:10px/1.4 var(--mono);padding:5px 8px;border-radius:4px;white-space:nowrap}
+.before .status{background:var(--red-soft);color:var(--red)}
+.after .status{background:var(--teal-soft);color:var(--teal)}
+.diagram{border:1px solid #dce2de;border-radius:7px;background:#fbfaf5;padding:10px 10px 9px}
+.time-head{display:grid;grid-template-columns:118px repeat(4,1fr);gap:5px;margin-bottom:5px}
+.time-head .h{font:10px/1.2 var(--mono);color:#81908f;text-align:center}
+.row{display:grid;grid-template-columns:118px 1fr;gap:7px;align-items:stretch;margin-top:5px}
+.label{display:flex;align-items:center;font:11px/1.25 var(--mono);color:#40565b;background:#edf0ec;border-radius:4px;padding:5px 7px}
+.label.thread{background:var(--blue-soft);color:#234f6b}
+.label.stream{background:#e9ece5;color:#53615e}
+.track{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;min-height:34px;align-items:stretch}
+.event{border-radius:4px;padding:5px 7px;font-size:10.5px;line-height:1.25;display:flex;align-items:center;justify-content:center;text-align:center;border:1px solid transparent;min-height:34px}
+.event.main{background:var(--blue-soft);border-color:#bfd4e1;color:#214e6b}
+.event.worker{background:var(--orange-soft);border-color:#edc9b5;color:#74371f}
+.event.dma{background:var(--amber-soft);border-color:#e5d19c;color:#6e4a0c}
+.event.danger{background:var(--red-soft);border-color:#e8b8b2;color:var(--red);font-weight:650}
+.event.good{background:var(--teal-soft);border-color:#b6dbd1;color:#075e59;font-weight:650}
+.event.idle{background:#f1f2ee;border-color:#e0e4df;color:#9aa6a3;font-style:italic}
+.stream-track{position:relative;min-height:42px;border-radius:4px;background:
+  linear-gradient(90deg,#e1e6e1 0 5px,transparent 5px calc(100% - 5px),#e1e6d1 calc(100% - 5px));
+  border-top:1px dashed #bcc7c1;border-bottom:1px dashed #bcc7c1;overflow:hidden}
+.stream-track .rail{position:absolute;left:5px;right:5px;top:50%;height:2px;background:#c6d1ca;transform:translateY(-1px)}
+.stream-track .event{position:absolute;top:50%;transform:translateY(-50%);min-height:29px;z-index:2;padding:4px 7px}
+.callout{display:flex;align-items:flex-start;gap:8px;border-radius:5px;padding:8px 10px;margin-top:9px;font-size:11px;line-height:1.45}
+.callout.bad{background:var(--red-soft);color:#78352e;border:1px solid #e9c1bb}
+.callout.good{background:var(--teal-soft);color:#0a5f5a;border:1px solid #b9dbd2}
+.callout .icon{font:700 12px/1 var(--mono);padding-top:1px}
+.inline-code{font:10.5px/1.35 var(--mono);background:#eef0e9;border:1px solid #dde2da;border-radius:3px;padding:2px 4px;white-space:nowrap}
+.bottom{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
+.code-card{background:var(--white);border:1px solid var(--line);border-radius:8px;padding:14px 16px}
+.code-card h3{margin:0 0 8px;font-size:13px;letter-spacing:.02em;color:#40575b}
+.code{font:11.5px/1.55 var(--mono);background:#192b31;color:#e7eee8;border-radius:5px;padding:10px 12px;overflow:hidden;white-space:pre-wrap}
+.before-code .kw{color:#f2a58d}.after-code .kw{color:#91d9c8}.comment{color:#8ca49d}
+.mechanism{display:grid;grid-template-columns:1.18fr .82fr;gap:18px;margin-top:18px}
+.mech-card{background:var(--white);border:1px solid var(--line);border-radius:8px;padding:14px 16px;min-height:196px}
+.mech-card h3{margin:0 0 9px;font-size:13px;letter-spacing:.02em;color:#40575b}
+.chain{display:flex;align-items:stretch;gap:6px;margin:8px 0 10px}
+.chain .node{flex:1;background:#eef1eb;border:1px solid #d7dfd8;border-radius:5px;padding:7px 6px;text-align:center;font-size:10px;line-height:1.35;color:#3f565b}
+.chain .node.hot{background:var(--orange-soft);border-color:#e7c3b0;color:#74371f}
+.chain .node.safe{background:var(--teal-soft);border-color:#b6dbd1;color:#075e59;font-weight:650}
+.chain .arr{display:flex;align-items:center;color:#8c9b98;font:700 13px var(--mono)}
+.mech-pre{font:10.5px/1.5 var(--mono);background:#192b31;color:#e7eee8;border-radius:5px;padding:8px 10px;white-space:pre-wrap;margin:0}
+.mech-note{font-size:10.5px;color:#5b6e70;margin-top:8px}
+.mech-note b{color:var(--ink)}
+.warning-strip{background:var(--amber-soft);border:1px solid #e5d19c;color:#6e4a0c;border-radius:5px;padding:8px 10px;font-size:10.5px;line-height:1.45;margin-top:8px}
+.line-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:10px}
+.line-card{background:rgba(255,253,247,.82);border:1px solid var(--line);border-radius:5px;padding:8px 9px;font-size:10px;line-height:1.35;color:#586a6d}
+.line-card b{display:block;font:10px/1.3 var(--mono);color:var(--teal);margin-bottom:3px}
+.line-card .m{font:10px/1.3 var(--mono);color:var(--ink)}
+.fact{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px}
+.fact div{background:rgba(255,253,247,.75);border:1px solid var(--line);border-radius:5px;padding:8px 10px;font-size:10.5px;color:#506367}
+.fact b{display:block;font-size:12px;color:var(--ink);margin-bottom:2px}
+.footer{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin-top:17px;padding-top:10px;border-top:1px solid var(--line);font-size:10.5px;color:#687977}
+.footer .mono{font-family:var(--mono)}
+.legend{display:flex;gap:13px;flex-wrap:wrap;align-items:center;margin-top:10px;font-size:10.5px;color:#5d706f}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+@media print{body{padding:0}.page{margin:0;width:1587px;min-height:1123px;box-shadow:none}}
+</style>
+</head>
+<body>
+<main class="page">
+  <section class="head">
+    <div>
+      <div class="eyebrow">GLM-5.3-Flash · Issue 02 · Async H2D</div>
+      <h1>异步 H2D：worker 线程用了错的 stream</h1>
+      <p class="subtitle">O2/O3 把 CPU→DLC copy 放到线程池；修复前 worker 使用自己的 thread-local default stream，主线程却在 graph capture stream 上继续提交 consumer kernel。两者没有顺序关系，最终可能在 <span class="inline-code">custom_gather_tensor</span> 读到尚未完成的 block table / seq_lens。</p>
+      <div class="metrics">
+        <span class="pill bad">O2 复现 bad_vld_base</span>
+        <span class="pill bad">O3 复现 bad_vld_base</span>
+        <span class="pill warn">defer-free=0 仍复现</span>
+        <span class="pill">修复后 3/3 冷启动通过</span>
+      </div>
+    </div>
+    <div class="head-right">
+      <div class="metric"><b>3</b><span>相关线程：main + 2 个 copy worker</span></div>
+      <div class="metric"><b>2 → 1</b><span>实际参与 H2D 的 stream 数</span></div>
+      <div class="metric"><b>O2/O3</b><span>问题位于线程池异步 H2D</span></div>
+      <div class="metric"><b>PASS</b><span>修复后 3 轮启动 + 基础请求</span></div>
+    </div>
+  </section>
+
+  <section class="compare">
+    <article class="panel before">
+      <div class="panel-head">
+        <h2>修复前 <span class="small">worker 使用自己的 default stream</span></h2>
+        <span class="status">RACE WINDOW</span>
+      </div>
+      <div class="diagram">
+        <div class="time-head"><div></div><div class="h">t0</div><div class="h">t1</div><div class="h">t2</div><div class="h">t3</div></div>
+
+        <div class="row">
+          <div class="label thread">Main thread</div>
+          <div class="track">
+            <div class="event main" style="grid-column:1 / span 1">copy_()<br>立即返回</div>
+            <div class="event main" style="grid-column:2 / span 1">wait_for_async_copy()<br><b>只等提交</b></div>
+            <div class="event danger" style="grid-column:3 / span 2">custom_gather_tensor<br>读取 metadata</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="label thread">Worker #1</div>
+          <div class="track">
+            <div class="event worker" style="grid-column:1 / span 1">CPU staging<br>复制 pinned source</div>
+            <div class="event worker" style="grid-column:2 / span 1">H2D 提交</div>
+            <div class="event dma" style="grid-column:3 / span 2">DMA 仍在途</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="label thread">Worker #2</div>
+          <div class="track"><div class="event idle" style="grid-column:1 / span 4">idle / 线程池里的另一个 worker</div></div>
+        </div>
+
+        <div class="row">
+          <div class="label stream">S_capture</div>
+          <div class="stream-track">
+            <div class="rail"></div>
+            <div class="event danger" style="left:50%;width:48%">gather kernel</div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="label stream">S_default</div>
+          <div class="stream-track">
+            <div class="rail"></div>
+            <div class="event dma" style="left:25%;width:73%">H2D DMA（worker 的 thread-local current stream）</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout bad"><span class="icon">×</span><span><b>没有跨 stream 顺序保障。</b> <span class="inline-code">wait_for_async_copy()</span> 只保证 worker 完成提交/清理；<span class="inline-code">S_capture</span> 上的 gather 仍可能与 <span class="inline-code">S_default</span> 上的 H2D 并发，读到旧 block table 或 seq_lens。</span></div>
+    </article>
+
+    <article class="panel after">
+      <div class="panel-head">
+        <h2>修复后 <span class="small">worker 继承 caller stream</span></h2>
+        <span class="status">STREAM ORDERED</span>
+      </div>
+      <div class="diagram">
+        <div class="time-head"><div></div><div class="h">t0</div><div class="h">t1</div><div class="h">t2</div><div class="h">t3</div></div>
+
+        <div class="row">
+          <div class="label thread">Main thread</div>
+          <div class="track">
+            <div class="event main" style="grid-column:1 / span 1">copy_()<br>立即返回</div>
+            <div class="event main" style="grid-column:2 / span 1">wait_for_async_copy()<br>等 worker 提交</div>
+            <div class="event good" style="grid-column:3 / span 2">custom_gather_tensor<br>在 S_capture</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="label thread">Worker #1</div>
+          <div class="track">
+            <div class="event worker" style="grid-column:1 / span 1">CPU staging</div>
+            <div class="event good" style="grid-column:2 / span 1">H2D 提交到<br>S_capture</div>
+            <div class="event dma" style="grid-column:3 / span 2">DMA 在 S_capture 排队</div>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="label thread">Worker #2</div>
+          <div class="track"><div class="event idle" style="grid-column:1 / span 4">idle / 使用同一 caller stream 也安全</div></div>
+        </div>
+
+        <div class="row">
+          <div class="label stream">S_capture</div>
+          <div class="stream-track">
+            <div class="rail"></div>
+            <div class="event dma" style="left:25%;width:29%">H2D</div>
+            <div class="event good" style="left:55%;width:40%">gather</div>
+          </div>
+        </div>
+        <div class="row">
+          <div class="label stream">S_default</div>
+          <div class="stream-track">
+            <div class="rail"></div>
+            <div class="event idle" style="left:5%;width:90%">不参与这次 H2D</div>
+          </div>
+        </div>
+      </div>
+      <div class="callout good"><span class="icon">✓</span><span><b>H2D 与 consumer 在同一 stream。</b> worker 捕获 <span class="inline-code">caller_stream</span>，在 worker 内执行 <span class="inline-code">DLCStreamGuard(caller_stream)</span>；H2D 先入队，gather 后入队，stream 顺序保证 gather 不会读到未完成的 metadata。</span></div>
+    </article>
+  </section>
+
+  <section class="bottom">
+    <article class="code-card before-code">
+      <h3>修复前：worker 自行取 thread-local stream</h3>
+      <div class="code"><span class="comment">// main thread → 线程池</span>
+GetGlobalAtenThreadPool().enqueue([=] {
+  DLCGuard device_guard(currentDeviceIdx);
+  <span class="kw">// getCurrentDLCStream() 是 thread-local</span>
+  <span class="kw">// worker 得到自己的 S_default</span>
+  cpu_storage_to_dlc_tensor(..., non_blocking=true);
+});</div>
+    </article>
+    <article class="code-card after-code">
+      <h3>修复后：捕获 caller stream 并在 worker 中恢复</h3>
+      <div class="code"><span class="comment">// 调用线程</span>
+auto caller_stream = getCurrentDLCStream(currentDeviceIdx);
+GetGlobalAtenThreadPool().enqueue([=] {
+  DLCGuard device_guard(currentDeviceIdx);
+  <span class="kw">DLCStreamGuard stream_guard(caller_stream);</span>
+  cpu_storage_to_dlc_tensor(..., non_blocking=true);
+});</div>
+    </article>
+  </section>
+
+  <section class="mechanism">
+    <article class="mech-card">
+      <h3>消费者 kernel 启动前的等待链</h3>
+      <div class="chain">
+        <div class="node hot">copy worker<br>完成 staging</div><div class="arr">→</div>
+        <div class="node">DMA 已提交<br>pending 计数归零</div><div class="arr">→</div>
+        <div class="node">wait_for_async_copy()<br>返回</div><div class="arr">→</div>
+        <div class="node safe">consumer kernel<br>提交到同一 stream</div>
+      </div>
+      <pre class="mech-pre">// DLCKernelLaunch.h:70-75
+inline void wait_for_async_copy() {
+  if (auto* tp = TryGetGlobalAtenThreadPool())
+    tp-&gt;run_pending_tasks();
+  c10::dlc::DlcAsync(ASYNC_WAIT_WAIT);
+}
+
+// DLCKernelLaunch.h:935 / 1094
+if (!get_async_bypass()) wait_for_async_copy();</pre>
+      <div class="mech-note"><b>调用点：</b>每个 DLC kernel 参数设置前，而不是在 <span class="inline-code">copy_()</span> 返回前。</div>
+    </article>
+    <article class="mech-card">
+      <h3>“等待”到底等了什么？</h3>
+      <pre class="mech-pre">// AtenThreadPool.h:72-78
+task_completed() -&gt; pending_tasks_--
+
+// DLCFunctions.cpp:324-338
+ASYNC_WAIT_ADD  -&gt; async_count++
+ASYNC_WAIT_SUB  -&gt; async_count--
+ASYNC_WAIT_WAIT -&gt; while (async_count &gt; 0)</pre>
+      <div class="warning-strip"><b>它等待的是 worker 完成 staging、提交 DMA 和资源交接，不是 DMA 真正传输完成。</b><br>真正的数据可见性依赖 producer 与 consumer 在同一 stream。</div>
+      <div class="mech-note"><b>不是屏障的同步：</b><span class="mono">defer_async_copy_release()</span> 受 pending 字节阈值控制，且发生在 <span class="inline-code">task_completed()</span> 之后，不能保证 consumer 不提前执行。<br><b>非阻塞 copy 的额外等待：</b><span class="mono">Copy.cpp:17-33</span> 还会对 src/dst tensor 做 <span class="inline-code">async_wait()</span>，但同样不建立跨 stream 依赖。</div>
+    </article>
+  </section>
+
+  <section class="line-grid">
+    <div class="line-card"><b>DLCKernelLaunch.h:70-75</b>全局等待入口<br>run_pending_tasks + ASYNC_WAIT_WAIT</div>
+    <div class="line-card"><b>DLCKernelLaunch.h:935 / 1094</b>kernel 参数打包前调用<br>consumer launch 的等待点</div>
+    <div class="line-card"><b>AtenThreadPool.h:72-114</b>pending_tasks_ 计数<br>task_completed / CV 唤醒</div>
+    <div class="line-card"><b>DLCFunctions.cpp:324-338</b>async_count 原子计数<br>归零只代表提交完成</div>
+    <div class="line-card"><b>Copy.cpp:17-33</b>非阻塞 copy<br>src/dst tensor 级 async_wait</div>
+  </section>
+
+  <section class="fact">
+    <div><b>O0</b>同步 copy，可规避；但目标是保留 O3</div>
+    <div><b>O2/O3</b>都使用线程池异步 H2D，均能复现</div>
+    <div><b>关键规则</b>DLC current stream 是 thread-local</div>
+    <div><b>修复位置</b><span class="mono">pytorch/aten/src/ATen/native/dlc/Copy_cpu.h</span></div>
+  </section>
+
+  <footer class="footer">
+    <div class="legend"><span><i style="background:#bfd4e1"></i>main thread</span><span><i style="background:#edc9b5"></i>copy worker</span><span><i style="background:#e5d19c"></i>DMA / stream event</span><span><i style="background:#b6dbd1"></i>ordered path</span><span><i style="background:#e8b8b2"></i>race / failure</span></div>
+    <div><span class="mono">Copy_cpu.h:1020 / 1049 / 1086</span> · 2026-11-20 · 修复后 3/3 冷启动 PASS，基础请求 HTTP 200</div>
+  </footer>
+</main>
+</body>
+</html>

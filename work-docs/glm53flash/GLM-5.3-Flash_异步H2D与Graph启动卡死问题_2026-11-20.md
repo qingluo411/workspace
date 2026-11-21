@@ -836,3 +836,113 @@ seq_lens=[8,24,24,24,24,24,24,24]
    - 1/8 路并发和 graph/eager 对照；
    - 再推进 `num_spec=3/4/8`。
 
+---
+
+## 9. 2026-11-20：问题二根因与 O3 stream 修复
+
+### 9.1 问题一的最新修正
+
+后续在 KPool DLC kernel 内、`hbm_to_smem()` 之后临时加入 qsl 端点断言和条件打印，
+capture 阶段断言没有触发，说明 kernel 实际收到的 qsl 是正确的。第 8.9/8.10 节中
+“kernel 收到错误 qsl”的结论应修正为：
+
+- 原始 `query_start_loc` 正确；
+- capture 内 `starts.clone()` 的结果被 host D2H check 过早读取；
+- 这是 host check 在 capture 内的读取竞态，不是 KPool kernel 输入错误。
+
+### 9.2 问题二的分层实验
+
+使用问题二配置分别测试：
+
+| 配置 | 结果 |
+|---|---|
+| `DLC_SYN_COPY_ASYNC=O0` | 可规避启动卡死 |
+| `DLC_SYN_COPY_ASYNC=O2` | 复现 `custom_gather_tensor bad_vld_base` |
+| `DLC_SYN_COPY_ASYNC=O3` | 复现 `custom_gather_tensor bad_vld_base` |
+| `DLC_SYN_COPY_ASYNC=O3` + `DLC_ASYNC_COPY_DEFER_FREE_BYTES=0` | 仍复现 |
+
+O2 已经包含线程池异步 H2D，但不包含异步 D2H，因此问题范围收敛到：
+
+```text
+CPU pinned tensor -> DLC tensor 的异步 H2D 提交路径
+```
+
+`DLC_ASYNC_COPY_DEFER_FREE_BYTES=0` 仍失败，说明仅仅等待 DMA 完成还不够；需要进一步
+检查 async copy worker 的 stream/顺序。
+
+### 9.3 根因
+
+`pytorch/aten/src/ATen/native/dlc/Copy_cpu.h` 的 O2/O3 H2D 路径会把 copy 放到
+`GetGlobalAtenThreadPool()` 的后台线程。修复前 worker 内直接调用：
+
+```cpp
+c10::dlc::getCurrentDLCStream(currentDeviceIdx)
+```
+
+但 DLC 的 current stream 是 **thread-local** 的；worker 线程没有继承调用线程的
+current stream，会使用自己的 default stream。主线程则在 graph capture 的独立 stream
+上继续提交 kernel。`wait_for_async_copy()` 只能保证 worker 已经完成提交/清理，不能
+保证 copy 和主线程后续 kernel 位于同一 stream 上，因此 gather 可能读到尚未完成的
+block table/seq_lens，最终表现为：
+
+```text
+custom_gather_tensor bad_vld_base: Vld base out of range
+```
+
+### 9.4 修复
+
+在 `handle_h2d_copy()` 的调用线程先捕获 caller stream：
+
+```cpp
+c10::dlc::DLCStream caller_stream =
+    c10::dlc::getCurrentDLCStream(currentDeviceIdx);
+```
+
+异步 worker 内同时设置 device 和 stream guard：
+
+```cpp
+c10::dlc::DLCGuard device_guard(currentDeviceIdx);
+c10::dlc::DLCStreamGuard stream_guard(caller_stream);
+```
+
+两个异步 H2D 分支都使用该 caller stream，使 staging、H2D 和主线程后续 kernel 处于
+同一 stream。修复文件：
+
+```text
+pytorch/aten/src/ATen/native/dlc/Copy_cpu.h
+```
+
+### 9.5 验证结果
+
+修复后使用问题二配置 `MTP=1 + FULL_DECODE_ONLY graph + prefix-cache on +
+DLC_SYN_COPY_ASYNC=O3`，每轮前执行 full soft reset：
+
+| 轮次 | 启动 | 基础请求 |
+|---|---|---|
+| run1 | PASS | HTTP 200 |
+| run2 | PASS | 未重复请求 |
+| run3 | PASS | 未重复请求 |
+
+三轮均越过 `Profiling CUDA graph memory: FULL=4 (largest=16)` 并到达
+`Application startup complete`，没有再出现 `custom_gather_tensor bad_vld_base`。
+
+基础请求结果：
+
+```text
+HTTP 200
+prompt_tokens=20, completion_tokens=64
+```
+
+日志：
+
+```text
+log/repro_async_h2d_20261120/issue2_o3_streamfix_run1.log
+log/repro_async_h2d_20261120/issue2_o3_streamfix_run2.log
+log/repro_async_h2d_20261120/issue2_o3_streamfix_run3.log
+log/repro_async_h2d_20261120/issue2_o3_streamfix_run1_smoke.json
+```
+
+当前结论：问题二的概率性启动卡死已定位到 O2/O3 async H2D worker 的 thread-local
+stream 错误，并通过 caller-stream 修复。三轮冷启动通过，但仍需继续做多轮启动、
+并发请求和长上下文回归后才能作为最终发布结论。
+
