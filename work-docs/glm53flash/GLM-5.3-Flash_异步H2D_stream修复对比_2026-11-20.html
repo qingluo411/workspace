@@ -29,7 +29,7 @@
 html,body{margin:0;background:var(--paper);color:var(--ink)}
 body{font:15px/1.5 var(--sans);padding:26px}
 @page{size:A3 landscape;margin:0}
-.page{width:1548px;min-height:1210px;margin:0 auto;background:
+.page{width:1548px;min-height:1540px;margin:0 auto;background:
   linear-gradient(rgba(23,45,52,.025) 1px,transparent 1px),
   linear-gradient(90deg,rgba(23,45,52,.025) 1px,transparent 1px),
   var(--paper);
@@ -103,6 +103,23 @@ h1{font-size:43px;line-height:1.15;letter-spacing:-.045em;margin:9px 0 9px;font-
 .line-card{background:rgba(255,253,247,.82);border:1px solid var(--line);border-radius:5px;padding:8px 9px;font-size:10px;line-height:1.35;color:#586a6d}
 .line-card b{display:block;font:10px/1.3 var(--mono);color:var(--teal);margin-bottom:3px}
 .line-card .m{font:10px/1.3 var(--mono);color:var(--ink)}
+.section-title{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin-top:20px;padding-top:13px;border-top:1px solid var(--line)}
+.section-title h2{font-size:21px;line-height:1.2;letter-spacing:-.025em;margin:4px 0 0}
+.section-title .meta{font:10px/1.4 var(--mono);color:var(--muted);text-align:right}
+.exp-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:11px}
+.exp-card{background:var(--white);border:1px solid var(--line);border-radius:7px;padding:11px 13px;min-height:176px;position:relative}
+.exp-card:before{content:"";position:absolute;left:0;right:0;top:0;height:3px;border-radius:7px 7px 0 0}
+.exp-card.fail:before{background:var(--red)} .exp-card.ref:before{background:var(--teal)}
+.exp-card h3{font-size:13px;margin:2px 0 6px;color:#31494f}
+.exp-status{display:inline-block;font:9px/1.2 var(--mono);letter-spacing:.06em;padding:3px 6px;border-radius:3px;margin-bottom:7px}
+.exp-status.fail{background:var(--red-soft);color:var(--red)} .exp-status.ref{background:var(--teal-soft);color:var(--teal)}
+.exp-card p{font-size:10.5px;line-height:1.45;color:#5b6e70;margin:5px 0}
+.exp-code{font:10px/1.45 var(--mono);background:#192b31;color:#e7eee8;border-radius:4px;padding:7px 8px;white-space:pre-wrap;margin:7px 0}
+.exp-card .tiny{font-size:10px;color:#708281;margin-top:5px}
+.decision{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-top:10px;padding:10px 15px;background:var(--teal-soft);border:1px solid #b6dbd1;border-radius:6px}
+.decision b{font-size:13px;color:#075e59;white-space:nowrap}
+.decision span{font-size:11px;line-height:1.45;color:#255d59}
+.decision .mono{white-space:nowrap}
 .fact{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px}
 .fact div{background:rgba(255,253,247,.75);border:1px solid var(--line);border-radius:5px;padding:8px 10px;font-size:10.5px;color:#506367}
 .fact b{display:block;font-size:12px;color:var(--ink);margin-bottom:2px}
@@ -308,9 +325,58 @@ ASYNC_WAIT_WAIT -&gt; while (async_count &gt; 0)</pre>
     <div><b>修复位置</b><span class="mono">pytorch/aten/src/ATen/native/dlc/Copy_cpu.h</span></div>
   </section>
 
+  <section class="section-title">
+    <div><div class="eyebrow">EVENT DEPENDENCY EXPERIMENT · 2026-11-21</div><h2>copy-stream + event：尝试过，但外部 event 没有进入 capture 依赖</h2></div>
+    <div class="meta">MTP=1 + FULL_DECODE_ONLY graph + O3<br>两种 event wait 放置方式均 FAIL</div>
+  </section>
+
+  <section class="exp-grid">
+    <article class="exp-card fail">
+      <h3>① worker-side event wait</h3>
+      <span class="exp-status fail">FAIL · bad_vld_base</span>
+      <div class="exp-code">worker:
+  H2D on S_default
+  event.record()
+  event.block(S_capture)</div>
+      <p>worker 直接操作 caller/capture stream。服务仍停在 graph memory profiling，芯片报 <span class="inline-code">custom_gather_tensor</span>。</p>
+      <div class="tiny">结论：跨线程直接插 wait 不可靠。</div>
+    </article>
+
+    <article class="exp-card fail">
+      <h3>② caller-side event wait</h3>
+      <span class="exp-status fail">FAIL · 64 MiB keepalive 仍失败</span>
+      <div class="exp-code">worker:
+  H2D on S_default
+  event.record()
+
+caller:
+  wait_for_async_copy()
+  event.block(current_stream)</div>
+      <p>在调用线程的 pending event 队列中等待，wait 与 consumer 同线程、同 capture stream；仍然复现。</p>
+      <div class="tiny">排除 event 提前销毁和 wait 线程错误。</div>
+    </article>
+
+    <article class="exp-card ref">
+      <h3>PyTorch CUDA 参考语义</h3>
+      <span class="exp-status ref">CURRENT STREAM</span>
+      <div class="exp-code">cudaMemcpyAsync(..., current_stream)
+  -&gt; capture 记录 memcpy node
+kernel(..., current_stream)
+  -&gt; stream order</div>
+      <p>PyTorch 的 <span class="inline-code">non_blocking=True</span> H2D 默认提交到 current stream，不另起后台 copy stream。独立 copy stream 要参与 capture，必须 record/wait 都在 capture 内完成 join。</p>
+      <div class="tiny">外部 event 从非 capture stream 进入 capture：不是可靠依赖。</div>
+    </article>
+  </section>
+
+  <div class="decision">
+    <b>最终决策：采用 caller-stream 方案</b>
+    <span>worker 把 H2D 提交到 caller/capture stream，consumer 也在同一 stream；仍是异步 DMA，不增加 host sync。event 实验保留在分支 <span class="mono">feat/async-h2d-event-dependency</span>，不作发布候选。</span>
+    <span class="mono">3/3 PASS</span>
+  </div>
+
   <footer class="footer">
     <div class="legend"><span><i style="background:#bfd4e1"></i>main thread</span><span><i style="background:#edc9b5"></i>copy worker</span><span><i style="background:#e5d19c"></i>DMA / stream event</span><span><i style="background:#b6dbd1"></i>ordered path</span><span><i style="background:#e8b8b2"></i>race / failure</span></div>
-    <div><span class="mono">Copy_cpu.h:1020 / 1049 / 1086</span> · 2026-11-20 · 修复后 3/3 冷启动 PASS，基础请求 HTTP 200</div>
+    <div><span class="mono">Copy_cpu.h:1020 / 1049 / 1086</span> · 2026-11-21 · caller-stream 3/3 PASS；event 实验分支 <span class="mono">89379e5a9c</span> 保留但不采用</div>
   </footer>
 </main>
 </body>
