@@ -2,8 +2,10 @@
 
 日期：2026-11-20  
 现场采集时间：2026-11-20 13:00-13:03（Asia/Shanghai）  
-状态：两组问题均已按复现命令验证；最后一次问题二验证实例当前仍处于卡住状态，
-未停止进程、未再次 reset 设备。
+最后更新：2026-11-21
+
+状态：两个问题均已定位并完成修复/规避验证；当前发布候选使用 caller-stream +
+`DLC_SYN_COPY_ASYNC=O3`，KPool host check 默认关闭。
 
 本文记录两个需要分开处理的问题：
 
@@ -11,6 +13,122 @@
 2. **MTP=1 + graph 启动阶段的概率性卡死，设备停在 `custom_gather_tensor` 的 `bad_vld_base: Vld base out of range`。**
 
 两者都发生在 graph capture/warmup 和异步 metadata/copy 附近，但报错层级、触发条件和当前证据不同，不能直接视为同一个 root cause。
+
+---
+
+## 0. 最终汇总（2026-11-21）
+
+### 0.1 问题一：KPool qsl host check
+
+**现象**
+
+`num_speculative_tokens > 1 + FULL_DECODE_ONLY graph` 时 capture 阶段性报错：
+
+```text
+kpool_slot_mapping: query_start_loc[0] must be 0, got 8
+```
+
+**根因**
+
+- Python 侧原始 `query_start_loc` 和传给 KPool 的输入是正确的；
+- `compute_kpool_slot_mappings_dlc()` 在 capture 内创建临时 `starts = qsl.clone()`；
+- `clone()` 是 capture 内的设备操作，host check 立即做 D2H 时它还没有 materialize；
+- host check 读到 graph pool 旧数据（如 `[8,24,...]`），误报 qsl 错误；
+- 在 DLC kernel 内部加 qsl 断言/打印后，capture 和 replay 均未触发，确认 KPool kernel 实际输入正确。
+
+**修复**
+
+- `DLC_KPOOL_SLOT_MAPPING_CHECK` 改为默认关闭；
+- 只有显式设置 `DLC_KPOOL_SLOT_MAPPING_CHECK=1` 时才启用 host check，用于未来排查 slot mapping 数值问题；
+- 常规服务不再需要设置 `DLC_KPOOL_SLOT_MAPPING_CHECK=0`。
+
+代码：
+
+```text
+pytorch/aten/src/ATen/native/dlc/FusedOps.cpp
+pytorch commit: 9cef9432de fix(dlc): disable KPool slot mapping checks by default
+```
+
+**验证**
+
+- 不设置 `DLC_KPOOL_SLOT_MAPPING_CHECK`，`num_spec=2 + graph + prefix-cache + async-scheduling + O3` 启动成功；
+- 健康检查 HTTP 200，基础请求 HTTP 200；
+- 在 ordered allreduce 基线下，`num_spec=2 + graph` 与 no-MTP eager 输出逐 token 一致。
+
+### 0.2 问题二：MTP=1 + graph 启动概率性卡死 / bad_vld_base
+
+**现象**
+
+```text
+Profiling CUDA graph memory: FULL=4 (largest=16)
+```
+
+之后超过 60 秒无推进，部分 rank 停在 `custom_gather_tensor`：
+
+```text
+bad_vld_base: Vld base out of range
+```
+
+**根因**
+
+- O2、O3 都能复现，O0 可规避，问题在线程池异步 H2D；
+- async H2D worker 使用自己的 thread-local default stream；
+- caller/main 线程在 graph capture stream 上继续提交 consumer kernel；
+- `wait_for_async_copy()` 只等待 worker 完成 staging、提交和清理，没有建立
+  copy stream 与 caller stream 的跨 stream 顺序；
+- gather 可能在 H2D 完成前读到不完整的 block table / seq_lens。
+
+**修复**
+
+worker 捕获调用线程的 `caller_stream`，在异步 H2D 的两个分支中都使用：
+
+```cpp
+DLCStream caller_stream = getCurrentDLCStream(currentDeviceIdx);
+GetGlobalAtenThreadPool().enqueue([=] {
+  DLCGuard device_guard(currentDeviceIdx);
+  DLCStreamGuard stream_guard(caller_stream);
+  ...
+});
+```
+
+这样 H2D 与 consumer kernel 在同一个 caller/capture stream 上排队，仍保持异步 DMA，不增加 host synchronize。
+
+代码：
+
+```text
+pytorch/aten/src/ATen/native/dlc/Copy_cpu.h
+pytorch branch: fix/async-h2d-caller-stream
+pytorch commit: 97c0f6f1f1 fix(dlc): submit async H2D on caller stream
+```
+
+**验证**
+
+- O3、`num_speculative_tokens=1 + graph` 3/3 冷启动成功；
+- 未再出现 `custom_gather_tensor bad_vld_base`；
+- 基础请求 HTTP 200；
+- 恢复后的 O3 + `num_spec=2 + prefix-cache + async-scheduling` 也启动成功并完成基础请求。
+
+### 0.3 event 方案结论
+
+尝试了 copy-stream + event dependency：
+
+- worker-side `event.record()` + `event.block(caller_stream)`：失败；
+- caller-side `wait_for_async_copy()` 中 `event.block(current_stream)`：失败；
+- 将 deferred cleanup 调大排除 event 提前销毁后仍失败。
+
+当前 DLC graph capture 下，外部 copy-stream event 没有形成可靠的 graph 内依赖。
+event 实验分支保留但不采用：
+
+```text
+pytorch branch: feat/async-h2d-event-dependency
+pytorch commit: 89379e5a9c wip(dlc): add event-based async H2D dependency
+```
+
+### 0.4 重要修正
+
+第 8.9、8.10 节中“KPool kernel 收到错误 qsl”的结论已被后续 kernel 内断言/打印和
+host-check 分析修正：真正错误在 capture 内 host D2H 读取临时 `starts`，不是 KPool kernel
+输入。历史对照与实验记录保留在本文件后续章节。
 
 ---
 
