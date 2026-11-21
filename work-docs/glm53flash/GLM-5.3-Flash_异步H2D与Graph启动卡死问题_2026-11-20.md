@@ -946,3 +946,95 @@ log/repro_async_h2d_20261120/issue2_o3_streamfix_run1_smoke.json
 stream 错误，并通过 caller-stream 修复。三轮冷启动通过，但仍需继续做多轮启动、
 并发请求和长上下文回归后才能作为最终发布结论。
 
+---
+
+## 10. 2026-11-21：event 依赖方案试验结果
+
+在 caller-stream 修复之外，尝试了标准 CUDA 风格的 copy-stream + event 依赖方案：
+
+```text
+worker: H2D on copy stream -> event.record(copy stream)
+caller: event.block(caller stream) -> consumer kernel
+```
+
+目标是不把 H2D 提交到 caller stream，而是显式建立跨 stream 依赖。
+
+### 10.1 试验版本
+
+分支：
+
+```text
+pytorch: feat/async-h2d-event-dependency @ 89379e5a9c
+baseline: fix/async-h2d-caller-stream @ 97c0f6f1f1
+```
+
+实现了两种 wait 放置方式：
+
+1. **worker-side wait**：worker 在 `event.record()` 后直接调用
+   `event.block(caller_stream)`。
+2. **caller-side wait**：worker 只负责 `record()`；`wait_for_async_copy()` 在调用线程
+   的当前 stream 上执行 `event.block(current_stream)`，代码位于：
+
+   ```text
+   pytorch/aten/src/ATen/native/dlc/AsyncCopyEvent.h
+   pytorch/aten/src/ATen/dlc/DLCKernelLaunch.h::wait_for_async_copy()
+   ```
+
+caller-side 版本用 thread-local pending event 队列，把 event 的 record 与 consumer
+线程上的 wait 分开，避免 worker 线程直接操作 caller/capture stream。
+
+### 10.2 结果
+
+两种 event 方案均使用问题二配置：
+
+```text
+MTP=1 + FULL_DECODE_ONLY graph + prefix-cache on + DLC_SYN_COPY_ASYNC=O3
+```
+
+结果均复现：
+
+```text
+Profiling CUDA graph memory: FULL=4 (largest=16)
+-> 60 秒无推进
+-> custom_gather_tensor bad_vld_base: Vld base out of range
+```
+
+失败卡集合仍随运行变化，但错误形态与修复前一致；full reset 后设备恢复
+`Halted/PASS`。
+
+日志：
+
+```text
+log/repro_async_h2d_20261120/issue2_o3_event_run1.log
+log/repro_async_h2d_20261120/issue2_o3_event_run2_keepalive.log
+log/repro_async_h2d_20261120/issue2_o3_event_caller_wait_run1.log
+```
+
+其中 `run2_keepalive` 把 `DLC_ASYNC_COPY_DEFER_FREE_BYTES` 调到 64 MiB，排除
+deferred cleanup 销毁 event 的可能；仍然失败。
+
+### 10.3 结论
+
+当前 DLC graph capture 路径下，用“worker/copy stream 上 record event，再在
+capture stream 上 wait event”没有形成 kernel 可依赖的有效顺序。可能原因包括：
+
+- event record/wait 跨 graph capture 边界时没有被正确捕获；
+- DLC `dlcStreamWaitEvent` 在 capture stream 上的跨线程/跨 graph 语义与 CUDA
+  预期不一致；
+- consumer kernel 打包参数时的全局 `wait_for_async_copy()` 与 event 依赖之间存在
+  未覆盖的提交顺序。
+
+这不是 event API 本身不可用，而是当前 async H2D + FULL_DECODE_ONLY graph 组合下，
+外部 event 没有作为 graph 内稳定依赖落地。
+
+因此当前保留已验证的 caller-stream 方案：
+
+```text
+worker: H2D -> caller/capture stream
+caller: consumer kernel -> same stream
+```
+
+该方案 3/3 冷启动通过。event 方案分支保留作后续研究，不作为当前发布候选；若继续
+推进，下一步应先做一个最小 graph capture 测例，单独验证 DLC 外部 event 的
+record/wait 是否会被 capture 并在 replay 中生效。
+
