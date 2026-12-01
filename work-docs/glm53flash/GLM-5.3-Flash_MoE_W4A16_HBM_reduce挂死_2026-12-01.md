@@ -182,3 +182,20 @@ else if constexpr (moe_wna16_config::scatter_on_cmem == 1) scatter_on_cmem = tru
 3. **复现脚本**：`work-tests/glm53-flash/repro_moe_w4a16_hang_20261201.py`
    （服务级：同 seed 连跑 C1/C2/C4 两轮，打印每个 bench 的 completed/failed；
    有 failed 即判定挂死复现）。
+
+## 9. 环境坑（复现时会踩到）
+
+1. **pytorch 必须带版本号重建**：`USE_CUDA=0 PYTORCH_BUILD_VERSION=2.5.0
+   PYTORCH_BUILD_NUMBER=0 python setup.py develop`。漏掉版本号会装成
+   `2.5.0a0+git...`，`transformers 5.18.0` 会走另一条导入路径，
+   触发 site-packages 里 `transformers/integrations/accelerate.py`
+   的 `NameError: name 'nn' is not defined`，服务起不来。
+2. **`pkill -f multiprocessing.spawn` 会把自己那条 shell 一起杀掉**，
+   清理残留 worker 请用 PID 列表：
+   `ps -eo pid,cmd | awk '/spawn_main|vllm serve/ && !/awk/ {print $1}'`。
+3. 挂死之后设备状态是"假干净"：直接重启会报
+   `Init: device 0 has active clients but invalid initialization flags 0x0`，
+   必须 `cltechpd_clnt -s --full` 做一次 full soft reset。
+4. `peek_stuck.sh` 读的是 SMEM 里**最后一次写入**的 kernel 配置，
+   在 batch 流水场景下不一定等于真正卡住的那个 kernel；判断"是否真停住"
+   要看 `run_state = Halted` + DMA tail==head + 主机 `current_task_num`。
