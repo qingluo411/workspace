@@ -1,0 +1,103 @@
+# GLM-5.3-Flash：开启 EP（专家并行）验证与性能对比
+
+日期：2026-12-01
+栈：kernel `perf-apply-20261128`（含 #8535 应用 + `db1da46a6` 回退 HBM reduce）、
+pytorch `perf-apply-20261128`（`a3757450d8` staging 复用）、vllm/vllm-cl `release-glm53flash`
+
+## 1. 结论
+
+1. **EP 可以开**：288 experts 按 ep_size 均分，MTP 草稿模型、prefix cache、
+   C1/C2/C4/C8 全部正常，**未复现 W4A16 HBM reduce 挂死**。
+2. **`--moe-ep-size 4`（ep=4 + 组内 TP=2，72 experts/rank）综合最好**：
+   短上下文 C16 吞吐 `+11.4%`、C32 `+10.8%`；2K 输入 C8 冷 TTFT `-10.5%`，
+   热吞吐与 TP 基本持平（`+1.9%`）。
+3. 纯 EP8（ep=8、MoE 内 tp=1，36 experts/rank）：短上下文 C16/C32 提升
+   `+7.8% / +11.7%`、冷 TTFT `-10.8%`，但 **2K 输入 C8 的 decode 热吞吐
+   `-7.6%`**（TPOT `51.0 → 56.2 ms`），MTP 接受率也略低。
+4. 权重切分轴变了但**总显存几乎不变**：TP8 是「288 experts × intermediate/8」，
+   EP8 是「36 experts × intermediate」。实测可用 KV：TP `29.9 GiB` /
+   EP8 `31.4 GiB`。
+
+## 2. 启动方式
+
+```bash
+cd /root/workspace/work-docs/glm53flash/vllm-cl/docs/glm5_flash
+export PORT=18005 MAX_MODEL_LEN=4096 GPU_MEMORY_UTILIZATION=0.85
+
+# 纯 EP：ep_size=8，MoE 内 tp=1，36 experts/rank
+setsid bash start_glm5_flash_vllm_cl.sh --max-num-batched-tokens 4096 --max-num-seqs 32 \
+  --enable-expert-parallel \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+
+# 混合（推荐）：ep_size=4 + 组内 TP=2，72 experts/rank
+... --enable-expert-parallel --moe-ep-size 4 ...
+```
+
+`--moe-ep-size` 是 vllm-cl 的兼容开关
+（`vllm_cl/patch/patch_legacy_adaptation.py`）：必须同时给
+`--enable-expert-parallel`，且 `tp_size % moe_ep_size == 0`；
+它把上游"整组 TP 拉平成 EP"改成"DLC 旧布局：EP 子组内保留 TP"。
+
+启动日志确认：
+
+```
+[EP Rank 0/8] Expert parallelism is enabled. ... Local/global number of experts: 36/288.
+[EP Rank 0/4] Expert parallelism is enabled. ... Local/global number of experts: 72/288.
+```
+
+EP 链路：kernel 侧 `moe_router_apply_expert_map()` 把 global topk id 映射成
+local id（非本 rank 置 -1），MoE 输出在各 rank 只算自己的专家，
+最后由 `moe_runner._maybe_reduce_final_output()` 在同一 TP 组上做一次 allreduce；
+shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce 一次。
+
+## 3. 正确性与稳定性
+
+| 检查 | EP8 | EP4 |
+|---|---|---|
+| 启动 / 权重加载 | OK（36/288） | OK（72/288） |
+| 17 只羊谜题（C1） | 答 9，正常 | — |
+| C8 同 prompt（25*4） | 8 条中 7 条完全一致，答案均 100 | — |
+| 28K 上下文 needle（C2） | 2/2 取回 `4815162342`，后续普通请求正常 | — |
+| C1→C2→C4（seed 11）×2 轮 | 9/9 bench 完成，**无挂死** | — |
+| C16/C32/C8 各 bench | 0 失败 | 0 失败 |
+
+> 注：EP 下每 token 的 topk 里通常只有一部分是本 rank 专家，
+> `scatter_add_local`（要求 `counts[t] == topk`）不再命中，reduce 走 hybrid 路径；
+> 本次未出现挂死，但长 prefill（>1024 token，HBM reduce）的稳定性仍建议持续压测。
+
+## 4. 性能对比（MTP3、4K 上下文、max_num_seqs 32、同一构建）
+
+短上下文 decode（名义 49/64 token）：
+
+| 并发 | TP8 tok/s | EP4 tok/s | EP8 tok/s | TPOT (TP / EP4 / EP8) | TTFT (TP / EP4 / EP8) |
+|---:|---:|---:|---:|---|---|
+| 16 | 154.0 | **171.6 (+11.4%)** | 166.0 (+7.8%) | 73.3 / 68.1 / 70.3 ms | 1225 / 1108 / 1113 ms |
+| 32 | 226.3 | 250.7 (+10.8%) | **252.7 (+11.7%)** | 98.4 / 90.1 / 89.2 ms | 1755 / 1615 / 1616 ms |
+| MTP 接受率 | 61.0 / 62.4% | 61.3 / 63.5% | 53.5 / 56.5% | | |
+
+2K 输入 / 256 输出、C8：
+
+| 指标 | TP8 | EP4 | EP8 |
+|---|---:|---:|---:|
+| 冷 TTFT | 7.69 s | **6.88 s (-10.5%)** | **6.86 s (-10.8%)** |
+| 热 TTFT | 1.67 s | 1.53 s | 1.53 s |
+| 热吞吐 | 132.5 tok/s | **135.0 (+1.9%)** | 122.5 (-7.6%) |
+| 热 TPOT | 51.0 ms | 51.3 ms | 56.2 ms |
+
+> 口径说明：单次运行（未做 3 次中位数），同 seed、`temperature 0`、`--ignore-eos`；
+> 与 `GLM-5.3-Flash_性能测试_MTP3_高并发_2026-12-01.md` 的绝对值差异主要来自
+> 单次 vs 3 次中位数、以及该报告使用 `max_num_seqs 64`。
+
+## 5. 解读与后续
+
+- **EP 的收益主要来自 prefill**：每 rank 只算 1/ep 的专家，prefill 的 GEMM
+  形状更饱满，冷 TTFT 稳定下降约 10%。
+- **纯 EP8 的 decode 变慢**：2K 输入的 C8 每步只有 32 个 token（8 请求 × MTP 4），
+  摊到 36 个专家上每专家 token 数太少，且 allreduce 占比不变；接受率也略降。
+- **EP4 是折中**：prefill 保持 EP 的收益，decode 靠 ep 组内 TP=2 保住形状。
+- 建议下一步：
+  1. `--moe-ep-size 4` + 更高并发（C64）与长上下文（32K/64K）矩阵；
+  2. 试试 EPLB / 冗余专家（`--enable-eplb` 需 `enable_expert_parallel`）解决
+     expert 负载不均，尤其是 hot expert 导致的 allreduce 等待；
+  3. kernel 侧：EP 下 `scatter_add_local` 基本不命中，hybrid reduce 成为唯一路径，
+     建议算子组在 EP 形状（每 token 有效 refs < topk）下单独调优。
