@@ -9,6 +9,13 @@
 > RMSNorm + cat 的 Python fallback，`T=4/H=4096` 约 0.58 ms。详见
 > [`20_dlc_fused_eh_norm.md`](20_dlc_fused_eh_norm.md)。
 
+> **2026-12-01 追加（算子缺陷）**：新增 **#21b
+> `dlc_vllm_fused_moe_w4a16_awq_col_major` HBM reduce 挂死**（P0）。#21 的
+> "恒走 HBM gather/reduce"实现在 **271-token 的混批步**上会让设备静默停住
+> （XYS `Halted`、DMA 队列排空、无错误位，主机等不到完成）；已回退到分支前
+> CMEM scatter 规避，#8535 的默认开启需先修此缺陷。详见
+> [`21b_dlc_fused_moe_w4a16_hbm_reduce_hang.md`](21b_dlc_fused_moe_w4a16_hbm_reduce_hang.md)。
+
 > **2026-11-19 追加（算子精度）**：新增 **#21
 > `dlc_fused_moe_w4a16_deterministic_expert_reduce`**（P0）。W4A16 fused MoE
 > 原先按当前 active expert 数动态划分两个 XYS；总 token 数变化会移动分核边界，

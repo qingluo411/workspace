@@ -7,6 +7,35 @@
 
 # [Operator Request] dlc_mhc_fused_post_pre（mHC post+pre 融合，减少残差流往返）
 
+## 2026-11-25 评估结论：暂不建议实现
+
+基于当前 GLM-5.3-Flash A/B 64K kernel-log（rank0/TP0，profiling 的
+`custom_sync_all_machine` 已排除）：
+
+| 项 | A prefill | B prefill | Decode |
+|---|---:|---:|---:|
+| `custom_mhc_pre` | 28.04 s / 24.30% | 2.93 s / 22.26% | 14.8–15.1% |
+| `custom_mhc_post` | 6.49 s / 5.63% | 0.68 s / 5.15% | 3.1–3.2% |
+| 两者合计 | 34.53 s / **29.93%** | 3.61 s / **27.41%** | 约 18% |
+
+关键判断：
+
+1. **融合的上限收益低于本需求自己设定的 15% 门槛。** 即使假设融合后
+   `mhc_post` 的 launch/残差写回成本全部消失，最多也只省 A prefill 的 5.63%；
+   `mhc_post` 的计算本身仍然存在，不可能整段消失。
+2. **残差流一次性读回节省很小。** 当前 prefill chunk N=2048，单次
+   `residual [4096,4,2048]` BF16 为 **64 MiB**；2880 次调用合计约 180 GiB。
+   按 HBM 1.6 TB/s 估算约 **0.12 s**，仅占 A prefill 115.37 s 的 **0.1%**；
+   即使按 0.2 TB/s 保守估算也不到 1%。
+3. **mhc_pre 是计算主导，不是残差流读写主导。** mhc_pre 单次约 9.7 ms，
+   mhc_post 约 2.25 ms；融合不能减少 mhc_pre 的 GEMM/RMS/Sinkhorn/collapse
+   计算。真正的优化点在 mhc_pre 内部的 N=2048 tile 和计算路径。
+4. 因此不满足“收益 ≥15% 才投入”的准入条件，暂不建议新增
+   `dlc_mhc_fused_post_pre` 算子；应优先做 `mhc_pre` 内部优化，`mhc_post`
+   仅在单独测试证明其 5.6% 中有明显可优化部分时再处理。
+
+结论：**关闭/暂缓本条需求，不新开 issue。**
+
 ## 需求类型
 新增算子
 
@@ -16,7 +45,7 @@
 - 本次调整（2026-09-22）：需求类型与优先级（P2）均不变；建议先按 13/14 接入独立 pre/post 并实测残差流往返占比，收益 < 15% 则放弃本条。
 
 ## 优先级
-P2
+P2（2026-11-25 评估后：暂缓，不建议实现）
 
 ## 目标版本与期望时间
 GLM-5.3-Flash 适配 Phase 2（性能阶段）。正确性 bring-up 已在 native 上完成，本需求面向生产性能；具体里程碑待算子组排期确认。
