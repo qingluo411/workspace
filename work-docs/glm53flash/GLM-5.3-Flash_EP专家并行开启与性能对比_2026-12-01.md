@@ -50,7 +50,74 @@ local id（非本 rank 置 -1），MoE 输出在各 rank 只算自己的专家�
 最后由 `moe_runner._maybe_reduce_final_output()` 在同一 TP 组上做一次 allreduce；
 shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce 一次。
 
-## 3. 正确性与稳定性
+## 3. 并行切分示意（TP8 / EP4 / EP8）
+
+三种配置下，**attention（MLA/KDA）、dense 层、shared expert 都是 TP=8**，
+差别只在 routed experts 这一段的切分轴。GLM-5.3-Flash：hidden 4096、
+moe_intermediate 2048、288 routed experts、topk 8。
+
+### 3.1 TP8（当前生产）：专家全量，切 intermediate
+
+```
+ MoE 层：288 experts × inter 2048
+ ┌──────────────┬──────────────┬──────────────┬─────┬──────────────┐
+ │    rank0     │    rank1     │    rank2     │ ... │    rank7     │
+ │  E0  .. E287 │  E0  .. E287 │  E0  .. E287 │     │  E0  .. E287 │  ← 每 rank 都装 288 个专家
+ │ inter[0:256] │ inter[256:512]│ inter[512:768]│    │inter[1792:2048]│ ← 每个专家的 inter 切 8 份
+ └──────────────┴──────────────┴──────────────┴─────┴──────────────┘
+   token t 的 topk=8 个专家：8 个 rank 上各算 1/8 的中间维 → allreduce 求和
+   （每个 expert 的 8 份 partial 都来自 8 个不同 rank）
+```
+
+### 3.2 EP8（纯 EP，`--enable-expert-parallel`）：专家切 8 份，inter 全量
+
+```
+ MoE 层：288 experts × inter 2048
+ ┌──────────────┬──────────────┬─────┬──────────────┐
+ │    rank0     │    rank1     │ ... │    rank7     │
+ │ E0   .. E35  │ E36  .. E71  │     │ E252 .. E287 │  ← 每 rank 36 个专家（288/8）
+ │ inter 全量    │ inter 全量    │     │ inter 全量    │  ← inter 不再切
+ └──────────────┴──────────────┴─────┴──────────────┘
+   token t 的 8 个专家分散在约 8 个 rank 上（期望每个 rank ~1 个），
+   每个 rank 只算自己拥有的那个专家的完整 MLP → allreduce 求和
+```
+
+### 3.3 EP4（`--enable-expert-parallel --moe-ep-size 4`）：4 个 EP 组，组内 TP2
+
+```
+ MoE 层：288 experts × inter 2048
+ ┌───────────────────────────┬───────────────────────────┬─────┬───────────────────────────┐
+ │      ep_group0            │      ep_group1            │ ... │      ep_group3            │
+ │   rank0        rank1      │   rank2        rank3      │     │   rank6        rank7      │
+ │  E0 .. E71    E0 .. E71   │  E72..E143    E72..E143   │     │  E216..E287   E216..E287  │ ← 每组 72 个专家
+ │inter[0:1024] inter[1024:] │inter[0:1024] inter[1024:] │     │inter[0:1024] inter[1024:] │ ← 组内 inter 切 2 份
+ └───────────────────────────┴───────────────────────────┴─────┴───────────────────────────┘
+   token t 的 8 个专家按 4 个组摊开（期望每组 ~2 个），
+   组内 2 个 rank 各算这两个专家一半的 inter → 仍然只有一次 8 rank allreduce
+```
+
+### 3.4 三者对照
+
+| 项 | TP8 | EP4（ep=4 + 组内 TP2） | EP8（纯 EP） |
+|---|---|---|---|
+| `ep_size` / MoE 内 `tp_size` | 1 / 8 | 4 / 2 | 8 / 1 |
+| 每 rank 专家数 | 288（全量） | 72 | 36 |
+| 每专家 inter 切片 | 2048 / 8 = 256 | 2048 / 2 = 1024 | 2048（全量） |
+| MoE 权重 / rank | 288 × inter/8 | 72 × inter/2 | 36 × inter（三者相等） |
+| 每 token 本 rank 命中专家数（期望） | 8 | ~2 | ~1 |
+| collective 次数 | 1 次 8-rank allreduce | 同左 | 同左 |
+| kernel 归约路径 | ≤1024 token：CMEM scatter；>1024：HBM + `scatter_add_local` 快路径 | ≤1024：CMEM；>1024：HBM + **hybrid**（`refs<topk`） | 同 EP4 |
+| 实测 MTP3 表现 | 基线 | 短上下文 +11%，2K decode +2% | 短上下文 +8~12%，2K decode -8% |
+
+要点：
+- EP **不增加** collective 次数，也不改变 attention/dense 的切分，只改变
+  "哪个 rank 算哪些专家、按什么维度切"，所以权重总量与 KV 容量基本不变。
+- EP 把"每 rank 算所有专家的一小片"换成"每 rank 算少数专家的整片"：
+  GEMM 形状更饱满（prefill 收益），但单步 token 少时每专家 token 数也少
+  （2K 输入 C8 的 decode 变慢就是这条）。
+- EP4 在两者之间取折中：专家数少 4 倍、inter 只切 2 份。
+
+## 4. 正确性与稳定性
 
 | 检查 | EP8 | EP4 |
 |---|---|---|
@@ -73,7 +140,7 @@ shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce �
 > 因此 **≤1024 token 的批次仍然走 CMEM scatter（与 EP 无关）**，
 > 只有 **>1024 token 的 prefill** 才走 HBM，并在那里必然退到 hybrid。
 
-## 4. 性能对比（MTP3、4K 上下文、max_num_seqs 32、同一构建）
+## 5. 性能对比（MTP3、4K 上下文、max_num_seqs 32、同一构建）
 
 短上下文 decode（名义 49/64 token）：
 
@@ -96,7 +163,7 @@ shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce �
 > 与 `GLM-5.3-Flash_性能测试_MTP3_高并发_2026-12-01.md` 的绝对值差异主要来自
 > 单次 vs 3 次中位数、以及该报告使用 `max_num_seqs 64`。
 
-## 5. 解读与后续
+## 6. 解读与后续
 
 - **EP 的收益主要来自 prefill**：每 rank 只算 1/ep 的专家，prefill 的 GEMM
   形状更饱满，冷 TTFT 稳定下降约 10%。
