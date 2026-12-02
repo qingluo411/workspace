@@ -167,9 +167,26 @@ moe_intermediate 2048、288 routed experts、topk 8。
 
 - **EP 的收益主要来自 prefill**：每 rank 只算 1/ep 的专家，prefill 的 GEMM
   形状更饱满，冷 TTFT 稳定下降约 10%。
-- **纯 EP8 的 decode 变慢**：2K 输入的 C8 每步只有 32 个 token（8 请求 × MTP 4），
-  摊到 36 个专家上每专家 token 数太少，且 allreduce 占比不变；接受率也略降。
-- **EP4 是折中**：prefill 保持 EP 的收益，decode 靠 ep 组内 TP=2 保住形状。
+- **纯 EP8 的 decode 变慢**，两个机制（基于现有数据推断，可用 klog/EPLB 复核）：
+  1. **hot expert / 负载方差被逐层 allreduce 放大**。每步每 rank 的
+     (token, expert) 指派数 ≈ `tokens×topk/ep_size`：
+     C16（64 指派）→ EP8 每 rank 8 个（σ≈2.6，±33%），EP4 每组 16 个（σ≈3.7，±23%，
+     且组内两 rank 按 expert 集合均分、天然不抖）；
+     C32（128 指派）→ EP8 每 rank 16 个（±23%），抖动被摊薄 —— 所以 C32 上
+     EP8 与 EP4 基本打平（252.7 vs 250.7）；而 2K 输入 C8 只有 32 指派 →
+     EP8 每 rank 4 个（±47%），最慢的 rank 决定 42 层 MoE 每层的 allreduce，
+     这就是 2K decode -7.6% 的主因。EP4 把同一个 hot expert 的工作摊到组内
+     两个 rank（inter 各一半），straggler 直接减半。
+  2. **bf16 partial 的粒度变细**。`final_hidden_states` 是 bf16，allreduce 之前
+     每个 rank 先把自己的 partial 舍入成 bf16：TP8 一个 rank 内含该 token 的 8 个
+     expert（1 次舍入），EP4 约 2 个（4 次），EP8 约 1 个（8 次）。这既影响
+     数值一致性（#8535 那类），也解释实测 2K C8 的 MTP 接受率
+     55.3/53.5/56.5%（EP8） vs 57.6/58.3%（TP）、61.3/63.5%（EP4）。
+- **EP4 是折中**：专家数少 4 倍、inter 只切 2 份，prefill 保留 EP 的收益，
+  decode 的 straggler 与 bf16 partial 粒度都接近 TP。
+- 若要进一步压 EP8 的 straggler：上 EPLB / 冗余专家（`--enable-eplb` 需要
+  `--enable-expert-parallel`），或按 topk 频率做非均匀 expert 放置
+  （当前是 `Expert placement strategy: linear`）。
 - 建议下一步：
   1. `--moe-ep-size 4` + 更高并发（C64）与长上下文（32K/64K）矩阵；
   2. 试试 EPLB / 冗余专家（`--enable-eplb` 需 `enable_expert_parallel`）解决
