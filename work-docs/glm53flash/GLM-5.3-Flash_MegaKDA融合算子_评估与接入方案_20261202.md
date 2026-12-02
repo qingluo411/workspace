@@ -246,3 +246,26 @@ else:
 2. 修复后先跑 `ACCEPT_DIV=2 ACCEPTED_ONLY=1` 的 op 级回归，再开 `VLLM_DLC_KDA_FUSED_CHAIN=1`
    做 C1/C8 与 4Kx512 场景 A/B（目标：KDA 三段 11.24% → decode 省 6~9%）；
 3. 若最终确认"只保证跨步 state 一致、逐步输出可不同"，则改为采样/校验分离方案。
+
+## 11. 纯性能测量（不看精度，2026-12-02）
+
+方法：`work-tests/glm53-flash/bench_kda_fused_chain_20261202.py`
+（无精度断言，只计时；每次 reset 两个池，warmup 5 + 20 次取中位数，含一次同步）。
+另用分支自带 `DLC_FUSED_CHAIN_BENCH=1` 交叉验证。
+
+| 形状 | fused | conv+recurrent+gate | 加速 |
+|---|---:|---:|---:|
+| **B=8, T=4**（线上 MTP verify） | **334 µs** | 1000 µs | **3.0×** |
+| B=1, T=4 | 148 µs | 703 µs | **4.75×** |
+| B=8, T=1（plain decode） | 224 µs | 608 µs | **2.7×** |
+
+折算：4K×512 C8 的 kernel 占比里 KDA 三段合计 11.24%
+（recurrent 10.27% + conv 0.76% + gate 0.21%），子链快 ~3× →
+decode kernel 时间约省 7.5%，叠加 launch 数 3→1 的 host 开销，
+预期 **TPOT 改善 6–9%**。
+
+限制：
+1. **端到端数字尚未测**：错误输出会改变 MTP 接受率，吞吐/TPOT 会被"每 token 步数"污染，
+   公平的端到端 A/B 必须等 part-accept 语义修好之后再做（见 §10.3）；
+2. 上表 3-op 基线用 `accept=T`（满接受），生产的部分接受下绝对值可能略有差异，
+   但 3× 量级应保持。
