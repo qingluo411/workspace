@@ -86,3 +86,29 @@ kernel cycle 的 ~43%（mhc_post 11.8% + sparse 21.3% + kda c32 10.1%）量纲�
 3. KDA chunk prefill 的 C32 流水优化主要影响长 prompt prefill，
    建议在 P3 的 8K/32K 冷 prefill 矩阵里复测确认。
 4. 三项都在 kernel 仓 `perf-apply-20261128` 上，未推送远端。
+
+## 5. 第二批（2026-12-02 下午）
+
+基于 `release-glm53flash-3`（`bad01eb02`）追加两笔：
+
+| # | 优化 | 来源 | 本地 commit | 改动 |
+|---|---|---|---|---|
+| 4 | `mhc_pre_decode` 重写（1..100 token，四 head mHC decode） | `origin/jinmang-mhc_pre_decode-261202`（`e89f3bfe5`） | `ac815a76f` | `dlc_kernels/vllm/mhc_pre_decode.cpp`（重写 93%，+409/−452） |
+| 5 | sparse attention：去掉 attn 内 flash 路径 + 隐藏首页 DMA | `origin/sparse_attn_opt`（`a0a8fe429`，基于 `50cf77f80`） | `feda51f67` | 新增 `sparse_attn.hpp`（607 行），`sparse_attention_kv_cache_bf16.cpp` −518 行，specialized/common/local_gemm 小改 |
+
+应用时确认：
+
+- release 已有 `#8587` 的 mhc_pre decode/prefill 基线，`e89f3bfe5` 干净应用（无冲突）；
+- `a0a8fe429` 干净应用；kernel 名称/ABI 未变（用现有 release pytorch 即可，无需配套改动）。
+
+### 5.1 op 级验证（release 组合：kernel `feda51f67` + pytorch `563d776895`）
+
+| 测试类 | 结果 |
+|---|---|
+| `test_mhc_pre --static` | **8Pass/0Fail** |
+| `test_sparse_attention_kv_cache --static` | **13Pass/0Fail**（含两个 >1M 用例） |
+
+### 5.2 预期收益（未做整模 A/B）
+
+按 4K×512 C8 的 kernel 占比参考：`mhc_pre_decode` 13.6% / sparse attn 4.5%（decode 侧），
+两项都是 decode 热路径，具体幅度待整模 A/B。
