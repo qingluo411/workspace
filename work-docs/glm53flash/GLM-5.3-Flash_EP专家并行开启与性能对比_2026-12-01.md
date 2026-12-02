@@ -156,6 +156,64 @@ moe_intermediate 2048、288 routed experts、topk 8。
 `window_size=1000, step_interval=3000, num_redundant_experts=0`；
 `log_balancedness=true` 会带来每步集合通信开销，测完记得关掉。
 
+### 6.3 EPLB 现状实测（2026-12-02）
+
+**EPLB 在本栈不可用（两道门）**：
+
+1. `ParallelConfig` 校验直接拒绝（device 为 `dlc`）：
+   `Expert parallelism load balancing is only supported on CUDA devices or ROCm
+   devices or XPU devices now.`
+2. 即使绕过，`RoutedExperts.__init__` 会 raise
+   `NotImplementedError: EPLB is not supported DLCAWQMarlinMoEMethod.`
+   —— `DLCAWQMarlinMoEMethod` 未实现 `supports_eplb`（基类默认 False），
+   且 kernel 侧（`dlc_kernels/moe/`）没有 redundant/eplb 代码，无法表达"逻辑专家多副本"。
+
+**替代测量**：在 W4A16 MoE op 里加了环境变量开关的临时探针
+（`DLC_MOE_ROUTING_DUMP_DIR` / `..._TOKENS` / `..._MAX`，走
+`VLLM_DLC_MOE_ROUTING_DUMP_*` 透传到 worker），把 `selected_experts`
+（TP8 下是全局 expert id）按层 dump 出来，离线算 balancedness：
+
+- 采集口径：TP8 + MTP3 + `--eager`，8 并发，`num_tokens=32` 的 decode 步，
+  每进程 400 层 dump（=102,400 个指派）；
+- 指标：`balancedness = mean_rank_load / max_rank_load`，
+  **按层/按步计算**（每层一次 allreduce，这是真正决定等待的量），
+  另给 400 层聚合值。
+
+| 工作负载 | 全局 max/mean | Gini | EP2 聚合 | EP4 聚合 | EP8 聚合 | EP4 每层 mean / p5 / min | EP8 每层 mean / p5 / min | 理想重排(聚合) |
+|---|---:|---:|---:|---:|---:|---|---|---:|
+| random 合成（2K 上下文） | 2.32 | 0.213 | 0.979 | 0.965 | 0.936 | 0.748 / 0.577 / 0.520 | 0.600 / 0.438 / 0.360 | 0.9988 |
+| 仓库文档真实文本（~1.8K） | 2.50 | 0.201 | 0.988 | 0.954 | 0.913 | 0.773 / 0.615 / 0.533 | 0.617 / 0.463 / 0.356 | 0.9991 |
+| 竞赛题推理文本（硬币/骰子，长 CoT） | 2.59 | 0.188 | 0.974 | 0.958 | 0.924 | 0.717 / 0.516 / 0.413 | 0.553 / 0.385 / 0.288 | 0.9996 |
+
+结论：
+
+1. **专家热度不均是结构性的**：三组负载差 2.3–2.6 倍，与文本内容几乎无关
+   （真实文本只比 random 略差），所以 random 压测足以暴露这个问题。
+2. **逐层失衡远大于聚合值**：EP8 每层最慢 rank 要做 `1/0.553 ≈ 1.8×` 平均工作量，
+   EP4 是 `1/0.717 ≈ 1.4×`——这正好对应实测 TPOT 差距（EP8 在 2K C8 落后 7.6%，
+   EP4 持平）。
+3. **EPLB 的理论上限有限**：即使按测量分布做一次理想重排（无副本），
+   聚合 balancedness 也只能从 0.92 提到 0.9996，而**逐层抖动不会消失**
+   （32 token 时每 rank 只有 ~32 个指派，噪声本身就把逐层 balancedness 压到 ~0.8）。
+   要真正压平逐层峰值需要**冗余专家**，而 kernel 目前不支持。
+4. 因此当前推荐仍是 **EP4**（把 shard 变粗 + 组内均分）；EPLB 在 kernel 补齐
+   redundant 支持前不具备上线条件。
+
+### 6.4 竞赛题推理文本的顺带验证
+
+固定题：`work-tests/glm53-flash/prompts/dice_probability_754.txt`
+（硬币/骰子题，正确答案 `7/54 → 100m+n = 754`），脚本
+`run_dice_reasoning_probe_20261202.py`。
+
+- **答案正确**：8 并发中的一条完整推到 `P = 7/54`、`m=7, n=54`、
+  `100m+n = 754`，与手算一致；
+- **但 `\boxed{}` 拿不到**：temperature 0 下模型到 754 后仍反复自我复核，
+  1200 / 1500 / 3000 token 三种上限全部 `finish_reason=length`，8/8 未输出
+  `\boxed{}`。这是模型行为（长 CoT 不收尾），不是服务缺陷；
+  部署侧需要 reasoning parser / 明确的停止条件，或接受"答案在正文里"。
+- 同一 prompt 在 C1 与 C8 下给出不同推导过程（数值路径不同），
+  属于 #8535 那类 batch 相关数值差异，不是这次的新问题。
+
 ## 4. 正确性与稳定性
 
 | 检查 | EP8 | EP4 |
