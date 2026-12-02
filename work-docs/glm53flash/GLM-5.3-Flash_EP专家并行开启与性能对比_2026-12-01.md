@@ -187,6 +187,24 @@ moe_intermediate 2048、288 routed experts、topk 8。
 - 若要进一步压 EP8 的 straggler：上 EPLB / 冗余专家（`--enable-eplb` 需要
   `--enable-expert-parallel`），或按 topk 频率做非均匀 expert 放置
   （当前是 `Expert placement strategy: linear`）。
+
+### 6.1 `--moe-ep-size 4` 是不是"负载均衡"？
+
+**不是 EPLB 那种"把专家挪一挪/复制一份"的均衡，而是把同一份工作切得更"碎而均匀"。**
+它有两处结构性差别，只影响负载的**统计分布**，不改专家放置（仍是 linear）：
+
+1. **每 rank 的指派数翻倍、每片宽度减半**：同一 token 在 EP4 下命中本组的专家数
+   期望是 2（EP8 是 1），单次 GEMM 宽度 1024（EP8 是 2048）。指派数越多，
+   二项噪声的相对 σ 越小（≈ ÷√2），所以相对抖动从 ±33% 降到 ±23%。
+2. **组内两 rank 的负载完全相关**：同组两 rank 持有**同一组专家**、只按 inter 各分
+   一半，因此它们的指派集合逐 token 完全相同、工作量严格相等。
+   结果是"8 个独立负载取 max"退化成"4 对负载取 max"，max 的期望更小；
+   同时单个 hot expert 的墙钟时间被两人平摊。
+
+两点合起来就是实测的 +3.4%（C16）/ ±0（C32）/ +10%（2K C8）。
+但要强调：本次用的是 **random 合成 prompt**，288 experts 的命中率接近均匀，
+观测到的抖动主要是**二项抽样噪声**而不是真正的 hot-expert 偏斜。真实业务文本的
+专家分布可能更偏，那时 EP4 只能缓解、不能根治，仍需要 EPLB/冗余专家。
 - 建议下一步：
   1. `--moe-ep-size 4` + 更高并发（C64）与长上下文（32K/64K）矩阵；
   2. 试试 EPLB / 冗余专家（`--enable-eplb` 需 `enable_expert_parallel`）解决
