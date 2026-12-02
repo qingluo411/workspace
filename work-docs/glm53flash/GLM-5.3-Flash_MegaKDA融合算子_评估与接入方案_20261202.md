@@ -1,0 +1,151 @@
+# GLM-5.3-Flash：MegaKDA 融合算子（heilong-megakda）评估与接入方案
+
+日期：2026-12-02
+kernel 仓：`DLC_Custom_Kernel` 分支 `perf-apply-20261128`
+来源分支：`origin/heilong-megakda`（最终提交 `57d5939c2 refactor: make fused chain the sole KDA megakernel`）
+
+## 1. 结论
+
+**可用，已在真机（TYD）验证**；但**只覆盖 decode / 短链 verify**，长上下文 chunk prefill
+仍需保留现有路径。
+
+- 已应用并编译通过：`dlc_kernels/megakernel/kda_fused_chain.cpp`（562 行）+ 注册项
+  `custom_kda_fused_chain`（`dlc_src/kernel_info.yaml`），commit `11f59df17`；
+- 等价性测试 **8/8 通过**（真机）：输出 `rtol=2e-2/atol=3e-4`、state `5e-3/2e-6`、
+  conv 池 **bit-exact**、null slot 0 未被改写、两个"忽略输出"确实未被写
+  （commit `27d8130e6`，含本树 split-op ABI 适配）；
+- 预期收益：该负载下 KDA 三段合计占 decode kernel cycle **11.24%**
+  （recurrent 10.27% + conv 0.76% + gate 0.21%），按分支实测 2.7–7.3×
+  推算 decode step 可省 **约 6–9%**；对 prefill 无收益。
+
+## 2. 它融合了什么
+
+单个 kernel 内完成：
+
+1. causal depthwise Conv1d（4 tap，无 bias）+ SiLU；
+2. safe-gated KDA 递推（含 `A_log`/`dt_bias`、`lower_bound=-5`、`scale=1/sqrt(128)`）；
+3. weighted RMSNorm + sigmoid 输出 gate。
+
+QKV / gate 投影 GEMM 与 `o_proj` 仍在 kernel 外。
+
+## 3. ABI 与限制（摘自分支文档 + 本地实测）
+
+| 参数 | 形状（torch 视角） | 说明 |
+|---|---|---|
+| projected QKV `x` | `[N, 3*H*128]` bf16 | N = 所有请求 token 数之和，**必须 contiguous、无 view** |
+| conv weight `w` | `[3*H*128, 4]` fp32 | tap-major |
+| conv 池（in/out） | `[S+1, 3, 3*H*128]` bf16 | paged，slot 0 = null |
+| raw forget gate `g` | `[N, H, 128]` bf16 | |
+| raw beta | `[N, H]` bf16 | |
+| `A_log` / `dt_bias` | `[H]` / `[H,128]` fp32 | |
+| 递归 state（in/out） | `[S+1, H, 128, 128]` fp32 | paged，slot 0 = null，**物理行 = K**（= 我们的 `[S,H,Dv,Dk]`） |
+| 输出 gate `z` / norm weight | `[N,H,128]` bf16 / `[128]` bf16 | |
+| slots / query offsets / accepted | `[B]` / `[B+1]` / `[B]` int32 | 与现有 spec 语义一致 |
+| gated output | `[N, H, 128]` bf16 | |
+| 兼容输出（**不会被写**） | `[N, 3*H*128]`、`[N,H,128]` bf16 | 需传入，不能复用业务 tensor |
+| scalars | fp32/int32 | `lower_bound, scale, use_accepted, B, eps` |
+
+限制：
+
+- **只支持 decode 与短链 verify**（分支 scale 用例覆盖 T≤12–16，回归含 T=32），
+  **不支持长上下文 chunk prefill / tree verify**；
+- 本地 head 数 H ∈ {2,4,8,16,32,64}（TP8→H=8，TP16→H=4，TP4→H=16）；
+- 模型常量固定：64 global heads、Dk=Dv=128、`lower_bound=-5`、`scale=1/sqrt(128)`、
+  conv 4 tap 无 bias、SiLU；
+- 所有 tensor 必须是 canonical contiguous（不能传 view / storage offset）；
+- 每个 live 请求的 slot 必须唯一且为正；0/-1 输出 0 且不更新池；
+- 同一 live slot 的多次 launch 需调用方串行（我们单 stream 顺序执行，满足）。
+
+## 4. 与本树现有 KDA 链的契合度（关键，决定接入成本）
+
+| 项 | 现状 | 是否匹配 |
+|---|---|---|
+| conv 池分页 + `null_state_id=0` | `_conv_update_op` 已是 paged、`null_state_id=0` | ✅ 一致 |
+| spec 语义 | 已有 `query_start_loc` + `num_accepted_tokens` + `max_query_len` | ✅ 一致 |
+| state 布局 | `[S,H,Dv,Dk]`（#05 统一定义） | ✅ 与 `[S+1,H,128,128]` 物理行=K 一致（8/8 测试已证） |
+| q/k/v view | 现有路径把 `filtered` 切成 q/k/v **view** 传给 recurrent（#04c 的隐患源） | ✅ **融合后不再需要**，天然规避 strided-view 风险 |
+| 4D ABI 差异 | 本树 `dlc_kda_recurrent_decode` 需 `[1,N,H,D]` | ⚠️ 只影响测试基线，不影响融合 kernel |
+| rmsnorm+sigmoid gate | 独立 op `dlc_kda_rmsnorm_sigmoid_gate` | ✅ 被融合吸收 |
+
+## 5. 接入方案（三层，按顺序）
+
+### 5.1 kernel 层（已完成）
+
+- 新增 `dlc_kernels/megakernel/kda_fused_chain.cpp`；
+- `dlc_src/kernel_info.yaml` 增加 `custom_kda_fused_chain: kda_fused_chain`；
+- `bash build.sh -j 64` 增量 14 s 通过，已安装。
+- 注意：分支里另外那些 conv3d/expand/topk/mhc_pre/scatter 变更与本主题无关，**未取**。
+
+### 5.2 pytorch 层（待做，约 0.5 天）
+
+新增 aten op（与 `dlc_kda_recurrent_decode` 同风格）：
+
+```
+torch.dlc_kda_fused_chain(x, w, conv_pool, slots, starts, accept,
+                          g, beta, A_log, dt_bias, state_pool,
+                          z, norm_weight, dummy_a, dummy_b, out,
+                          lower_bound, scale, use_accepted, B, eps)
+```
+
+- 在 `aten/src/ATen/native/dlc/` 新增 impl，注册到 `FusedOps.cpp` 与 `.pyi`；
+- 参数校验按 §3（形状/dtype/contiguous/slot>0）；
+- 两个"兼容输出"由 op 内部按需 broadcast 成 0-stride 视图或使用调用方 scratch，
+  **避免每次分配 `N*3H*128` bf16**；
+- 单测：把分支的 `test_kda_fused_chain.py` 改成本仓库的 op 级用例（已有 8/8 基线）。
+
+### 5.3 vllm-cl 层（待做，约 1 天）
+
+`vllm_cl/patch/patch_kda.py` 的 decode 分支：
+
+```python
+use_fused = (num_tokens_per_req <= 32 and heads in {2,4,8,16,32,64}
+             and state_pool is paged and conv_pool is paged)
+if use_fused:
+    out = torch.dlc_kda_fused_chain(x, w, conv_pool, slots, qsl, accept, g, beta,
+                                    A_log, dt_bias, state_pool, z, norm_weight,
+                                    dummy_a, dummy_b, out, -5.0, 128**-0.5,
+                                    int(accept is not None), B, eps)
+else:
+    ... 现有 conv → recurrent → gate 路径 ...
+```
+
+要点：
+
+- **chunk prefill 路径完全不动**（kernel 不支持长序列）；
+- 融合后不需要再构造 q/k/v view，`_rearr()` 的 contiguous 处理可保留（x 仍需 contiguous）；
+- 两个 dummy 输出建议用模块级 scratch（按 `(N, 3H*128)` / `(N,H,128)` 缓存）；
+- graph capture 友好：`slots/starts/accept` 都是每次 launch 的输入，和现有 op 一致；
+- 保留开关（如 `VLLM_DLC_KDA_FUSED_CHAIN=1`），便于 A/B 与回退。
+
+## 6. 验证与收益预期
+
+| 阶段 | 方法 | 目标 |
+|---|---|---|
+| op 级 | `test_kda_fused_chain.py`（8 组 H/B/T）+ syntest | 已 8/8 通过 |
+| 模型级正确性 | 17 只羊 / 25×4 / 28K needle / MTP 接受率 | 与现状一致（±1pp） |
+| decode 性能 | C1/C8 TPOT；4K×512 C8 场景 | TPOT -6~9% |
+| 回归 | C1→C2→C4 混批、graph 开/关 | 无挂死、无 NaN |
+
+依据：今天 4K×512 C8（EP4、MTP3、100% 缓存命中）的 kernel-log 显示
+`dlc_kda_recurrent_decode` 10.27% + `kda_causal_conv_update` 0.76% +
+`kda_rmsnorm_sigmoid_gate_bf16` 0.21% = **11.24%**；分支实测该链
+2.7–7.3× → decode step 约省 **6–9%**。
+（prefill 主导的 TTFT 不受益，长 prompt 优化仍靠 sparse/kda-chunk 那几项。）
+
+## 7. 风险清单
+
+1. **scope 误用**：若把 chunk prefill 也送进融合 kernel 会静默错误（kernel 明确不支持）；
+   必须在 dispatch 处以 tokens-per-request 设门槛；
+2. **兼容输出必须未被写**：不能把业务 tensor 传进去，否则被校验/污染；
+3. **slot 生命周期**：0/-1 的定义与现有 `null_state_id=0` 一致，但若将来引入
+   `-1` 作为 PAD_SLOT_ID，需要确认内核语义（文档称 0 和 -1 都不更新池）；
+4. **H 与 TP**：当前 TP8→H=8 满足；若切 TP16/TP4 需相应 H=4/16（kernel 支持）；
+5. **数值边界**：输出在 bf16 处舍入两次（conv→bf16、KDA→bf16）与 split 链相同；
+   若后续修改 split 链的舍入点，融合 kernel 需同步。
+
+## 8. 建议的落地顺序
+
+1. 先做 §5.2 的 aten op + op 级用例（0.5 天）；
+2. 再做 §5.3 的 dispatch + 开关（1 天），先在 **C1/C8、4K×512 C8** 两个场景 A/B；
+3. 若 decode TPOT 收益 ≥5% 且接受率不变，再考虑默认开启，并把 prefill 门槛写进文档；
+4. 同步向算子同事反馈：融合 kernel 若要覆盖 chunk prefill，需要另立 issue。
