@@ -76,7 +76,21 @@ QKV / gate 投影 GEMM 与 `o_proj` 仍在 kernel 外。
 - `bash build.sh -j 64` 增量 14 s 通过，已安装。
 - 注意：分支里另外那些 conv3d/expand/topk/mhc_pre/scatter 变更与本主题无关，**未取**。
 
-### 5.2 pytorch 层（待做，约 0.5 天）
+### 5.2 pytorch 层（已完成）
+
+已实现并验证：
+
+- `aten/src/ATen/native/dlc/KdaRecurrentDecode.cpp` 追加
+  `dlc_kda_fused_chain_impl` + `dlc_kda_fused_chain`
+  （commit `d3e8b8b24b`）：形状/dtype/contiguous/alias 校验，`use_accepted`/`B`
+  由张量推导，兼容输出由调用方传入 scratch；
+- `native_functions.yaml` 注册为可变 op，`autogen: dlc_kda_fused_chain.out,
+  dlc_kda_fused_chain_functional`（torchgen 要求可变 op 必须成组）；
+- 编译安装通过；`torch.dlc_kda_fused_chain` 可见；
+- 分支自带的等价性测试改为调用**这个 aten op**后仍 **8/8 通过**
+  （`pytorch_test/test_kernel/attention/kda/test_kda_fused_chain.py`）。
+
+### 5.2b pytorch 层（原始草案，已被上面取代）
 
 新增 aten op（与 `dlc_kda_recurrent_decode` 同风格）：
 
@@ -93,7 +107,50 @@ torch.dlc_kda_fused_chain(x, w, conv_pool, slots, starts, accept,
   **避免每次分配 `N*3H*128` bf16**；
 - 单测：把分支的 `test_kda_fused_chain.py` 改成本仓库的 op 级用例（已有 8/8 基线）。
 
-### 5.3 vllm-cl 层（待做，约 1 天）
+### 5.3 vllm-cl 层（部分完成：封装 + 门槛已就绪，forward 改线待做）
+
+已实现（commit `405cfd3`）：
+
+- `kda_fused_chain_dlc(...)`：按 kernel ABI 组参，conv/state 池分页 + null slot 0，
+  `slots/query_start_loc/num_accepted` 转 int32，两个兼容输出用**按形状缓存的
+  scratch**（`_KDA_FUSED_CHAIN_SCRATCH`），避免热路径分配；
+- `kda_fused_chain_supported(...)`：拒绝 prefill / tree 输入 / 每请求 >32 token /
+  H 非 2 的幂；实测 decode 形状返回 True、512-token prefill 返回 False；
+- 端到端冒烟：H=8、B=2、T=4 调 wrapper → `out (8,8,128) bf16` 有限、state 有限；
+- 开关 `VLLM_DLC_KDA_FUSED_CHAIN=1`（**默认关**），保证当前路径不受影响。
+
+**forward 改线的落点（下一步，约 1 天）**：
+
+`vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`：
+
+1. `_forward_core_fused_norm(self, mixed_qkv, b, a, output_gate, core_attn_out)`
+   —— 现在内部是 `_forward_core(...)`（conv + recurrent）+ `_rms_norm_gated_cuda(...)`，
+   **这正是 conv/recurrent/norm 三件事的唯一汇合点**；
+2. 在该函数入口插入：
+   ```python
+   if (kda_fused_chain_enabled()
+       and attn_metadata.num_prefills == 0
+       and attn_metadata.spec_sequence_masks is None       # 仅普通 decode
+       and kda_fused_chain_supported(mixed_qkv, self.kv_cache[0], self.kv_cache[1],
+                                     attn_metadata.non_spec_query_start_loc,
+                                     num_prefills=attn_metadata.num_prefills)):
+       out = kda_fused_chain_dlc(
+           mixed_qkv, self._kda_conv_weight_4d, self.kv_cache[0], self.kv_cache[1],
+           slots=attn_metadata.non_spec_state_indices_tensor,
+           query_start_loc=attn_metadata.non_spec_query_start_loc,
+           num_accepted_tokens=attn_metadata.num_accepted_tokens,
+           raw_g=b, raw_beta=a, a_log=self.A_log, g_bias=self.dt_bias,
+           gate=output_gate, norm_weight=self.norm.weight, eps=self.norm.eps)
+       core_attn_out[:out.shape[0]].copy_(out)   # 或直接写 core_attn_out
+       return
+   ```
+   （`b` 是 raw forget gate、`a` 是 raw beta；命名沿用上游 `split_ba` 的返回顺序，
+   接入时需按实际语义核对——这是最容易搞反的一处）
+3. spec decode（`spec_sequence_masks is not None`）与 prefill 保持现有路径，
+   第一版**只开普通 decode**，spec/MTP verify 作为第二步（kernel 支持链式 verify，
+   但需要把 `spec_state_indices_tensor` 与 `num_accepted_tokens` 的语义对齐）。
+
+### 5.3b 原始接入草案（保留参考）
 
 `vllm_cl/patch/patch_kda.py` 的 decode 分支：
 
@@ -149,3 +206,14 @@ else:
 2. 再做 §5.3 的 dispatch + 开关（1 天），先在 **C1/C8、4K×512 C8** 两个场景 A/B；
 3. 若 decode TPOT 收益 ≥5% 且接受率不变，再考虑默认开启，并把 prefill 门槛写进文档；
 4. 同步向算子同事反馈：融合 kernel 若要覆盖 chunk prefill，需要另立 issue。
+
+## 9. 进度记录（2026-12-02）
+
+| 步骤 | 状态 | 证据 |
+|---|---|---|
+| kernel 引入 + 注册 + 编译 | ✅ | commit `11f59df17`，增量编译 14 s |
+| op 级等价性（KernelDesc 路径） | ✅ 8/8 | commit `27d8130e6` |
+| pytorch aten op + 注册 + 安装 | ✅ | commit `d3e8b8b24b` |
+| op 级等价性（aten 路径） | ✅ 8/8 | 测试已改用 `torch.dlc_kda_fused_chain` |
+| vllm-cl 封装 + 门槛 + 冒烟 | ✅ | commit `405cfd3`，默认关闭 |
+| forward 改线 + A/B | ⬜ 待做 | 落点与代码骨架见 §5.3 |
