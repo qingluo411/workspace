@@ -61,9 +61,17 @@ shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce �
 | C1→C2→C4（seed 11）×2 轮 | 9/9 bench 完成，**无挂死** | — |
 | C16/C32/C8 各 bench | 0 失败 | 0 失败 |
 
-> 注：EP 下每 token 的 topk 里通常只有一部分是本 rank 专家，
-> `scatter_add_local`（要求 `counts[t] == topk`）不再命中，reduce 走 hybrid 路径；
-> 本次未出现挂死，但长 prefill（>1024 token，HBM reduce）的稳定性仍建议持续压测。
+> 注：这里的路径差异是 **kernel 内部的两级分叉**，与 vLLM 侧无关：
+> 1) `vllm_fused_moe_w4a16_col_major_g_impl.hpp` 里的 `scatter_on_cmem`
+>    决定「CMEM scatter + `sum_final_hidden_states_cmem_row_major`」还是
+>    「HBM `scatter_add_mainLoopTokens`」；
+> 2) 只有在 HBM 分支里才进 `scatter_add_mainLoopTokens()`，它先试
+>    `scatter_add_local()`（要求每个 token 的 `token_ref_counts == topk`），
+>    不命中再走 hybrid DMA 归约。
+>
+> EP 下 `expert_map` 把非本 rank 专家置 `-1`，`token_ref_counts` 只统计本地专家，
+> 因此 **≤1024 token 的批次仍然走 CMEM scatter（与 EP 无关）**，
+> 只有 **>1024 token 的 prefill** 才走 HBM，并在那里必然退到 hybrid。
 
 ## 4. 性能对比（MTP3、4K 上下文、max_num_seqs 32、同一构建）
 
@@ -99,5 +107,6 @@ shared expert 的 `reduce_results=False`，与路由输出合并后只 reduce �
   1. `--moe-ep-size 4` + 更高并发（C64）与长上下文（32K/64K）矩阵；
   2. 试试 EPLB / 冗余专家（`--enable-eplb` 需 `enable_expert_parallel`）解决
      expert 负载不均，尤其是 hot expert 导致的 allreduce 等待；
-  3. kernel 侧：EP 下 `scatter_add_local` 基本不命中，hybrid reduce 成为唯一路径，
-     建议算子组在 EP 形状（每 token 有效 refs < topk）下单独调优。
+  3. kernel 侧：EP 只影响 **>1024 token 的 HBM 分支**（`scatter_add_local` 因
+     `counts < topk` 不命中而退到 hybrid）；≤1024 token 走 CMEM scatter 不受影响。
+     建议算子组在「EP + hybrid」这个组合上单独调优（本次 2K prefill 未见挂死）。

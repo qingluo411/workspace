@@ -103,6 +103,22 @@ p ...->vmem_faulted_                     # false
 → 与 decode 变体、输入 gather、`scatter_add_local` 都无关；问题在 **HBM
 gather/reduce 路线对中等 token 批次的处理**，且不是整条路线不可用（2048 正常）。
 
+## 补充：EP 下的表现（2026-12-02）
+
+开启 `--enable-expert-parallel` 后（`expert_map` 把非本 rank 专家置 -1），
+`token_ref_counts[t] < topk`，因此：
+
+- **≤1024 token** 的批次仍走 CMEM scatter（`scatter_on_cmem == true`），
+  与 EP 无关，实测正常；
+- **>1024 token** 的 prefill 走 HBM，且 `scatter_add_local()` 必然不命中、
+  退到 hybrid DMA 归约。EP8/EP4 下 2048-token prefill（C8 2048/256）各跑 3 次
+  以上均未挂死。
+
+说明 271-token 的挂死与本节的 fast/hybrid 分叉**无关**（该形状在 A/B 中
+两种 reduce 都挂），问题更可能在 HBM 路线中 reduce 之前的环节
+（`batch_fused_experts` 的 HBM 写出 / `gathered_output` 行范围）或
+`num_tokens` 非 128 倍数时的对齐处理。
+
 ## 建议排查点（按可疑度排序）
 
 1. **`num_tokens` 奇偶 / ALIGN 边界**：本次挂死批次 `num_tokens=271`

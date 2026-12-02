@@ -49,10 +49,14 @@ cltechpd_clnt -s --full
 ```bash
 export PATH=/root/workspace/.venv/bin:$PATH
 export VLLM_PLUGINS=dlc,dlc_patches
-export DLC_SKIP_VERSION_CHECK=0
 export DLC_SYN_GRAPH_CACHE=1
+export DLC_SYN_COPY_ASYNC=O3
+export DLC_MTP_DRAFTER_CUDAGRAPH=1
+export DLC_MTP_PROPOSER_CUDAGRAPH=1
 export VLLM_LOGGING_LEVEL=INFO
 export VLLM_USE_DLC_COL_MAJOR_MATMUL=1
+# 确定性 allreduce 基线
+export DLCCL_ORDERED_BF16_ALLREDUCE=1
 export PYTORCH_DLC_ALLOC_CONF=expandable_segments:True
 ```
 
@@ -63,14 +67,18 @@ vllm serve /data/models/GLM-5.3-Flash-Mix \
   --served-model-name GLM-5.3-Flash-Mix \
   --language-model-only \
   --dtype bfloat16 \
-  --max-model-len 4096 \
+  --max-model-len 131072 \
   --max-num-batched-tokens 4096 \
-  --max-num-seqs 64 \
+  --max-num-seqs 8 \
   --block-size 256 \
   --tensor-parallel-size 8 \
-  --gpu-memory-utilization 0.80 \
+  --gpu-memory-utilization 0.85 \
   --trust-remote-code \
   --port 18005 \
+  --enable-prefix-caching \
+  --mamba-cache-mode align \
+  --async-scheduling \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":5}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   --kernel-config '{"enable_jit_warmup": false}'
 ```
@@ -509,6 +517,10 @@ bash start_glm5_flash_vllm_cl.sh \
 - `cached_tokens` 只用于观测和验收；关闭该参数时字段为 `null` 或不出现，不代表
   prefix cache 未命中，仍应结合请求耗时和服务端 `Prefix cache hit rate` 判断。
 - 该参数不控制 `--enable-prefix-caching`；两者需要分别配置。
+- KDA/Mamba 的周期 checkpoint 默认每个请求最多保留最新 4 个，可用
+  `--mamba-prefix-checkpoint-max-per-request N` 调整；`0` 只保留最新语义位点，
+  `None` 回退到旧的 `max_model_len` 预留方式。`align` 模式的 Mamba state 物理池
+  会按该值估算，不再按 `max_model_len / 256` 放大。
 
 ## 6. 日志与诊断
 
