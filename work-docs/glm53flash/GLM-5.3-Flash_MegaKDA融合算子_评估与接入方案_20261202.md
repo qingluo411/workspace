@@ -217,3 +217,32 @@ else:
 | op 级等价性（aten 路径） | ✅ 8/8 | 测试已改用 `torch.dlc_kda_fused_chain` |
 | vllm-cl 封装 + 门槛 + 冒烟 | ✅ | commit `405cfd3`，默认关闭 |
 | forward 改线 + A/B | ⬜ 待做 | 落点与代码骨架见 §5.3 |
+
+## 10. forward 改线与验证结果（2026-12-02 续）
+
+### 10.1 已接线并跑通启动
+
+- `vllm/models/glm5next/common/kda.py`（commit `8fea389cec`，默认关）：
+  在 **spec-verify（MTP decode）** 分支调用 `torch.dlc_kda_fused_chain`，
+  成功后跳过 `o_norm`；`get_state_shape()` 在融合模式下把 conv 池收窄为
+  `conv_kernel-1`（3 宽，因为 megakernel 自己维护 accepted-prefix 历史）。
+- vllm-cl wrapper（commit `b41c123`）：按 kernel 的 `check()` 逐项校验 + 按需 contiguous 化。
+- 服务能起（EP4+MTP3，4K）：`[fused-chain] H=8 B=8 N=32 S=128 eps=1e-05`
+  —— 形状/池宽/门槛全部对上。
+
+### 10.2 但输出是错的
+
+- op 级：**满接受 11/11 通过**（含 B=8/T=4 线上形状、conv 池逐位一致）；
+- op 级：**部分接受（accept=tokens/2）8/11 失败**，且只比较"接受行"仍然失败；
+- 模型级：答案语义对但**词序错乱**（如 `for user 4 = 4 100 asking 100. 25 * 4 25`）。
+
+结论：megakernel 的 `accepted` 语义与本树 split 链（conv update + recurrent decode）
+在 `accept < T` 时不一致。生产接受率 ~55%，因此**该路径默认保持关闭**，
+已按 `op_requests/04d_dlc_kda_fused_chain_partial_accept.md` 提交给算子组。
+
+### 10.3 下一步
+
+1. 算子组确认/修复 part-accept 语义（issue 04d）；
+2. 修复后先跑 `ACCEPT_DIV=2 ACCEPTED_ONLY=1` 的 op 级回归，再开 `VLLM_DLC_KDA_FUSED_CHAIN=1`
+   做 C1/C8 与 4Kx512 场景 A/B（目标：KDA 三段 11.24% → decode 省 6~9%）；
+3. 若最终确认"只保证跨步 state 一致、逐步输出可不同"，则改为采样/校验分离方案。
