@@ -117,6 +117,45 @@ moe_intermediate 2048、288 routed experts、topk 8。
   （2K 输入 C8 的 decode 变慢就是这条）。
 - EP4 在两者之间取折中：专家数少 4 倍、inter 只切 2 份。
 
+### 6.2 要不要上 EPLB（+ `--moe-ep-size 4`）？
+
+**结论：先别把 EPLB 当作下一步；它解决的是"专家热度偏斜"，而我们还没有偏斜的证据。**
+
+理由：
+
+1. **前提不成立**：本次用的是 random 合成 prompt，288 experts 命中接近均匀，抖动量级
+   与二项分布吻合（见 6.1）。均匀分布下无论怎么摆专家，各 rank 的期望负载都一样，
+   `rearrange` 拿不到收益，却要付每步统计 + 周期性权重搬移的开销。
+2. **与 EP4 的语义不匹配**：EPLB 的模型是"每个 ep_rank 独占一批专家槽位"
+   （`physical_to_logical_map[ep_rank][slot]`），`rearrange` 按该表在不同 ep_rank 间
+   搬专家权重。`--moe-ep-size 4` 让同组两个 rank 持有**同一批专家、只切 inter**，
+   虽然我们的 patch 让两者的 `ep_rank` 相同、映射一致，理论上能对上，
+   但这条组合**从未验证过**，风险高于收益。
+3. **kernel 侧没有冗余专家支持**：`dlc_kernels/moe/` 里没有 `redundant`/`eplb` 相关代码，
+   `moe_router_apply_expert_map()` 只做"global id → 单个 local id"的重映射，
+   表达不了"一个逻辑专家有多个副本、按副本数分权重"。所以
+   `num_redundant_experts > 0` 在本栈上要么无效（副本闲置）要么算错。
+   （`num_redundant_experts=0` 的纯重排不涉及这条，但也回到第 1 点。）
+
+**建议的决策顺序（先量，再花钱）**：
+
+```bash
+# 只统计、不重排：step_interval 设到远大于压测步数，开 balancedness 日志
+--enable-eplb --eplb-config '{"num_redundant_experts":0,"step_interval":1000000,"log_balancedness":true}'
+```
+
+看日志里的 balancedness（各 rank 最大/平均负载比）：
+
+- 接近 1.0（例如 <1.1）→ **不需要 EPLB**，继续用 EP4，转向 `--moe-ep-size 2` /
+  更大 batch / 长上下文矩阵；
+- 明显 >1.2 → 再用**真实业务流量**复测一次，确认偏斜稳定存在后，才考虑
+  （a）纯 EP8 + EPLB（语义最干净，先 `num_redundant_experts=0` 验证重排能跑通，
+  再逐步加冗余），或（b）按 topk 频率做非均匀放置。
+
+注意：EPLB 必须与 `--enable-expert-parallel` 同时开启，`--eplb-config` 默认
+`window_size=1000, step_interval=3000, num_redundant_experts=0`；
+`log_balancedness=true` 会带来每步集合通信开销，测完记得关掉。
+
 ## 4. 正确性与稳定性
 
 | 检查 | EP8 | EP4 |
