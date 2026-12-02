@@ -269,3 +269,36 @@ decode kernel 时间约省 7.5%，叠加 launch 数 3→1 的 host 开销，
    公平的端到端 A/B 必须等 part-accept 语义修好之后再做（见 §10.3）；
 2. 上表 3-op 基线用 `accept=T`（满接受），生产的部分接受下绝对值可能略有差异，
    但 3× 量级应保持。
+
+## 12. 分支对齐状态（2026-12-02 收尾）
+
+四个工作分支已与各自 release 对齐（工作区干净）：
+
+| 仓库 | 工作分支 | HEAD | 与远端 |
+|---|---|---|---|
+| `DLC_Custom_Kernel` | `rel3-pick-20261202` | `bad01eb02` | = `origin/release-glm53flash-3`（本日已推送） |
+| `pytorch` | `release-glm53-flash` | `563d776895` | = `origin/release-glm53-flash` |
+| `vllm` | `release-glm53flash` | `b7b7a5990d` | = `origin/release-glm53flash` |
+| `vllm-cl` | `release-glm53flash` | `c3be0f8` | = `origin/release-glm53flash` |
+
+本地未推送的工作保存在独立分支，未丢失：
+
+- `pytorch`：`wip-moe-megakda-20261202`（= 原 `perf-apply-20261128`，5 笔：MoE ×4 + MegaKDA aten op）
+- `vllm`：`wip-megakda-20261202`（`8fea389cec` MegaKDA 接线）
+- `vllm-cl`：`wip-megakda-20261202`（`b41c123`/`405cfd3` wrapper + `f19ef84` routing-dump 透传）
+- `DLC_Custom_Kernel`：`perf-apply-20261128`（MoE + megakda 全量）
+
+### 12.1 顺带结论：>1M sparse 的"隐患"只是本地混搭
+
+- `_n2097152` 命名只存在于本地 wip 分支（来自 `e01dfd80df`），两个远端都已回退该套专用变体；
+- release pytorch 对 `max_tokens==2097152` 走**无页数后缀**的通用变体，配合 kernel 侧
+  `fcae2edcd`（去断言/去 `MAX_PAGES` 截断）即可工作；
+- pytorch 重编到 release 后，`test_sparse_attention_kv_cache --static` **13Pass/0Fail**
+  （之前 11/13 的失败确认为本地构建 skew，无需提缺陷）。
+
+### 12.2 后续若要继续 MegaKDA
+
+在 `vllm` 的 `wip-megakda-20261202` 上 rebase 到 `b7b7a5990d` 时，预计在
+`vllm/models/glm5next/common/kda.py` 有冲突（上游 revert 删除了 `_rearr` 的 dense 拷贝，
+与 megakda 的 `_forward` 改动位于同文件）。此外仍需先解决
+`op_requests/04d` 的 part-accept 语义分歧。
