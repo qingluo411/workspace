@@ -79,3 +79,42 @@ torch.dlc_kda_recurrent_decode(q4, k4, v4, g4, beta3, A_log, dt_bias, state,
 - conv 池宽度已按 kernel 要求收窄为 `conv_kernel-1 = 3`（原为 3+num_spec=6）；
 - 所有操作数已按 kernel 的 `check()` 条件在 Python 侧校验并 contiguous 化；
 - 生产 warmup 的单页池已用 `S>1` 门槛排除（否则 kernel 会断言 `invalid geometry`）。
+
+## 附二：accept 扫描（2026-12-02，H=8 / B=1 / T=4，单步）
+
+把融合的 `accepted=a`（a=1..4）与 split 链的 `accepted=j`（j=1..4）做**交叉矩阵**，
+比较 conv 池 / state / 输出：
+
+| fused\split | j=1 | j=2 | j=3 | j=4 |
+|---|---|---|---|---|
+| **a=1** | **conv 0.00 / state 0.0000** | 2.19 / 0.083 | 2.03 / 0.112 | 2.14 / 0.467 |
+| a=2 | 2.38 / 0.126 | 2.38 / 0.109 | 2.38 / 0.120 | 2.38 / 0.455 |
+| a=3 | 2.16 / 0.083 | 2.38 / 0.080 | 2.16 / 0.097 | 2.38 / 0.464 |
+| a=4 | 2.14 / 0.091 | 2.16 / 0.109 | 2.38 / 0.137 | **1.89 / 0.524** |
+
+读法：
+
+1. **`accepted=1` 时逐位一致**（conv 池 0.00、state 0.0000）→ 只有在"没有回滚"的
+   单 token 路径上一致；
+2. `accepted>=2` 时**找不到任何 j 能对上**（不是 off-by-one 能解释的），
+   且 conv 池的最大差恒为 ~2.38（与 j 无关）→ 融合写回的池既不是"提交 accepted 前缀"
+   也不是"提交全部"，更像是**历史重排（reorder）路径写错了**；
+3. 满接受时（pytest `ACCEPT_DIV=1`）conv/state 又完全一致 → 说明问题集中在
+   **部分接受时的历史重排 + 池写回**这条分支。
+
+因此请算子组重点看：`accepted < tokens` 时，conv 3-tap 环的**顺序**与**写回位置**
+（文档所述 "At a partial accept, the state and reordered history are written
+immediately at the prefix boundary"）。
+
+> 注：本节表格里的"输出"列未采信（诊断脚本忘了取融合 op 的返回值，比较的是空 buffer）；
+> conv 池与 state 两列是有效比较。pytest 的 `ACCEPTED_ONLY=1` 模式已修正为取融合返回值
+> 与 gated 输出比较，仍失败。
+
+## 附三：最省事的三个判别实验（建议算子组先做）
+
+1. **两步收敛实验**：第 1 步 `accepted=2`、第 2 步 `accepted=T`（满接受），
+   看第 2 步的输出/state 是否与 split 链收敛一致 —— 若一致，说明只影响
+   "部分接受当步"，问题收敛到池写回顺序；
+2. **池行序对比**：把融合写回的 conv 池三行与 split 的三行做逐行匹配
+   （打印 3×W 的实际值），确认是"整体轮转 1 行"还是"只写了前 accepted 行"；
+3. **`accepted=2` 且 T=2**（即满接受）是否一致 —— 用于区分"T 影响"与"accepted 影响"。
