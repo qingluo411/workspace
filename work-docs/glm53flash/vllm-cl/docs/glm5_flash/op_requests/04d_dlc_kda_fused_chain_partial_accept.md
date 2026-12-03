@@ -118,3 +118,31 @@ immediately at the prefix boundary"）。
 2. **池行序对比**：把融合写回的 conv 池三行与 split 的三行做逐行匹配
    （打印 3×W 的实际值），确认是"整体轮转 1 行"还是"只写了前 accepted 行"；
 3. **`accepted=2` 且 T=2**（即满接受）是否一致 —— 用于区分"T 影响"与"accepted 影响"。
+
+## 更新（2026-12-03）：算子侧已修复，我们侧验证通过
+
+`origin/heilong-megakda` 新增 `35dfca23f "fix: align fused KDA chain with serving
+partial-accept ABI"`（+ `9fe4ab114`、`0e1a81121` 两个测试提交），修复内容与本文第 3 节
+提的三点一一对应：
+
+1. **conv 池可为宽窗口**：`conv_rows >= 3`，按 `3 + num_spec` 行校验 → 我们线上
+   6 宽池不需要再收窄（此前为适配 3 宽池做的 `get_state_shape(num_spec=0)` 改动应撤销）；
+2. **`use_accepted=0` 覆盖非空 accepted 描述符**（与 `custom_dlc_kda_recurrent_decode` 对齐）；
+3. **token-page 槽选择**：conv 取 `spec_state_indices[:,0]`，recurrent 初值取 `accepted-1`；
+   宽 ABI 下 conv 提交**完整候选窗口**，由下一次 launch 的 accepted 数选择读偏移。
+
+### 我们侧的复核矩阵（TYD，aten op 直调，H=8）
+
+| B | T | conv 行数 | accept | out(全行) | out(接受行) | conv 池 | state |
+|---|---|---|---|---|---|---|---|
+| 1 | 4 | **6** | 1..4 | ≤0.0001 | ≤0.0001 | **0.0000** | **0.000000** |
+| 8 | 4 | **6** | 1..4 | ≤0.0010 | ≤0.0010 | **0.0000** | ≤3e-5 |
+| 8 | 1 | 6 | 1 | 0.0000 | 0.0000 | **1.8125** ⚠️ | 0.000000 |
+| 1 / 8 | 4 | 3（legacy） | 2..4 | 差异 | 差异 | 差异 | 差异 |
+
+结论：
+
+- **线上 ABI（6 宽池、T=4、B≤8）部分接受全部一致** → 本 issue 的阻塞已解除；
+- 3 宽池 + 部分接受仍不一致，属 kernel 文档保留的 legacy 窄 ABI 语义（非线上用法）；
+- **待算子组确认**：`B=8, T=1` 配 6 宽池时 conv 池写回仍与 split 链差 1.81；
+  T=1 不是 MTP verify 形状（恒为 1+num_spec），优先级低，但建议顺手看一眼。

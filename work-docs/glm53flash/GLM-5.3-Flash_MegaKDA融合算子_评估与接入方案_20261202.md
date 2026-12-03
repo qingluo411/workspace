@@ -302,3 +302,23 @@ decode kernel 时间约省 7.5%，叠加 launch 数 3→1 的 host 开销，
 `vllm/models/glm5next/common/kda.py` 有冲突（上游 revert 删除了 `_rearr` 的 dense 拷贝，
 与 megakda 的 `_forward` 改动位于同文件）。此外仍需先解决
 `op_requests/04d` 的 part-accept 语义分歧。
+
+## 13. 算子更新：serving partial-accept ABI 修复（2026-12-03）
+
+`origin/heilong-megakda` 新增：
+
+| commit | 内容 |
+|---|---|
+| `35dfca23f` | 对齐 serving partial-accept ABI：宽 conv 池（3+num_spec）、`use_accepted=0` 覆盖非空 accepted、token-page 槽选择（conv 列 0 / recurrent `accepted-1`） |
+| `9fe4ab114` | 测试：变长 spec conv 窗口 |
+| `0e1a81121` | 测试：accepted=1/2 与 B=8 部分接受 |
+
+我方复核（TYD，aten op 直调）：**6 宽池 + T=4 + B=8、accepted=1..4 全部与 split 链一致**
+（out ≤0.001、conv 池 0.0000、state ≤3e-5）。3 宽 legacy 池 + 部分接受仍按文档保留差异；
+`B=8,T=1,6宽` 的 conv 池仍差 1.81（非线上形状，已记录待确认）。
+
+因此接入侧要做两处调整（尚未做）：
+
+1. 撤销 `get_state_shape()` 在融合模式下把 conv 池收窄为 3 的改动（kernel 现在直接吃 6 宽池）；
+2. vllm/vllm-cl 的 megakda 分支 rebase 到当前 release（`b7b7a5990d` / `c3be0f8`），
+   vllm-cl wrapper 里 `_need("conv_pool", ..., 3, width)` 的 3 行假设要放宽为 `>=3`。
