@@ -112,3 +112,55 @@ kernel cycle 的 ~43%（mhc_post 11.8% + sparse 21.3% + kda c32 10.1%）量纲�
 
 按 4K×512 C8 的 kernel 占比参考：`mhc_pre_decode` 13.6% / sparse attn 4.5%（decode 侧），
 两项都是 decode 热路径，具体幅度待整模 A/B。
+
+## 6. 第三批（2026-12-03）：convert_req_index #8693
+
+| # | 优化 | 来源 | commit | 改动 |
+|---|---|---|---|---|
+| 6 | `convert_req_index_to_global_index`：`max_num_blocks_per_req ≤ 128` 时整行 block_table 一次 permute 取回，TRF 软件流水，block_size 为 2 的幂时用移位代替除法 | `origin/qingshan-perf-8693-261202`（`1181bc007`） | `6dc3faf38` | `fused_op/convert_req_index_to_global_index.cpp`（+102） |
+
+op 级：`test_convert_req_index_to_global_index --static` → **2Pass/0Fail**。
+已推送 `release-glm53flash-3`（`feda51f67` → `6dc3faf38`）。
+
+## 7. release 组合整模验证（2026-12-03，32×4K / 512 输出 / C8）
+
+栈：kernel `6dc3faf38` + pytorch `563d776895` + vllm `b7b7a5990d` + vllm-cl `c3be0f8`；
+`--enable-expert-parallel --moe-ep-size 4`、MTP3、`MAX_MODEL_LEN=32768`（KV 池 262,144 token）、
+`--max-num-seqs 8`、`gpu_memory_utilization=0.85`；**未启用 megakda**（release 不含）。
+
+| 轮次 | 完成/失败 | TTFT | TPOT | ITL | 输出吞吐 | MTP 接受率 | 时长 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| run1（冷） | 32/0 | 5,992 ms | 70.3 ms | 184.5 ms | 96.9 tok/s | 54.8% | 169 s |
+| **run2（缓存命中）** | 32/0 | **941 ms** | **48.7 ms** | 126.8 ms | **155.3 tok/s** | 54.0% | 105 s |
+
+缓存命中：服务端累计 46.7% → run2 ≈ 93.4%（4096-token prompt 在 block=256 下的上限）。
+
+### 7.1 与 12-02 同场景基线对比
+
+基线（12-02 03:30，kernel = 首批 3 项 + **MoE #8535**）：run1 6,075 ms / 83.2 ms / 83.4 tok/s；
+run2 995 ms / 57.7 ms / 130.8 tok/s。
+
+| 指标 | 基线 | 现在 | Δ |
+|---|---:|---:|---:|
+| run1 TTFT | 6,075 ms | 5,992 ms | −1.4% |
+| run1 TPOT | 83.2 ms | 70.3 ms | **−15.5%** |
+| run1 吞吐 | 83.4 tok/s | 96.9 tok/s | **+16.2%** |
+| run2 TTFT | 995 ms | 941 ms | −5.4% |
+| run2 TPOT | 57.7 ms | 48.7 ms | **−15.6%** |
+| run2 吞吐 | 130.8 tok/s | 155.3 tok/s | **+18.7%** |
+| MTP 接受率 | 54.0–56.3% | 54.0–54.8% | 持平 |
+
+⚠️ 这个对比混了两个变量：**新增 3 笔优化**（mhc_pre_decode 重写、sparse attn 重构、#8693）
+**与移除 MoE #8535**（≤1024 token 回到 CMEM scatter）。#8693 自身只占 decode cycle 1.5% 左右，
+主要收益应来自 mhc_pre_decode（13.6%）与 sparse attn（4.5%），以及 MoE 路径回退。
+
+### 7.2 正确性
+
+| 检查 | 结果 |
+|---|---|
+| 17 只羊 | 答 9 ✅ |
+| 25×4 | 答 100 ✅ |
+| C8 同 prompt 12×12 | 8/8 输出含 **144** ✅ |
+| 1.6K 文本 needle（C1） | 取回 `4815162342` ✅ |
+| bench 失败数 | 0/32（两轮） |
+| MTP 接受率 | 54.0–54.8%（健康，非 100%） |
