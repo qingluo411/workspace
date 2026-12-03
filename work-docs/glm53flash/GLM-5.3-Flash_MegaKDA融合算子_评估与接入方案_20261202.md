@@ -368,3 +368,44 @@ decode kernel 时间约省 7.5%，叠加 launch 数 3→1 的 host 开销，
 因此：**megakda 在当前场景不划算**（收益 ~1–3%，且引入维护成本与新 ABI）；
 若后续要重估，应在 KDA 占比更高的场景（例如更长上下文 decode、或 KDA 层数/head 更多）
 先做 kernel-log 剖面，再决定是否继续。
+
+## 15. 只看 KDA 子链：快多少（2026-12-03）
+
+### 15.1 op 级（amortized：连续 100 次调用、只在末尾同步一次）
+
+生产形状 H=8 / B=8 / T=4 / 6 宽池：
+
+| 接受数 | conv+recurrent+gate | fused | 加速 |
+|---|---:|---:|---:|
+| accept=4（满） | 514.5 µs/call | **226.2 µs/call** | **2.27×** |
+| accept=2（部分） | 513.3 µs/call | **233.9 µs/call** | **2.19×** |
+
+### 15.2 整模（32×4K / 512 / C8，warm 轮）
+
+| 构建 | TTFT | TPOT | 吞吐 | 接受率 |
+|---|---:|---:|---:|---:|
+| release（无 megakda） | 941 ms | 48.7 ms | 155.3 tok/s | 54.0% |
+| megakda（去掉每层同步后） run2 | 935 ms | **45.1 ms** | **163.8 tok/s** | 57.0% |
+| megakda run3 | 923 ms | **45.5 ms** | **159.6 tok/s** | 55.6% |
+
+→ **TPOT −6.6%~−7.4%**，吞吐 +2.8%~+5.5%（吞吐受接受率 54→56-57% 影响）。
+
+### 15.3 之前只有 1–3% 的原因（已修）
+
+vllm-cl wrapper 里有一段 per-layer 的偏移校验：
+
+```python
+if int(starts[0].item()) != 0 or int(starts[-1].item()) != tokens: ...
+```
+
+`tensor.item()` 是 **D2H 同步**，34 层 × 2 次/步会把设备流水打断，正好吃掉 megakernel
+在子链上的 2.2×。改为只在 `VLLM_DLC_KDA_FUSED_CHAIN_DEBUG=1` 时校验
+（commit `5950bcf`）后，整模收益恢复到 ~6–7%，与"KDA 占 decode 约 11%、子链 2.2×"的
+推算一致。
+
+### 15.4 小结
+
+- **单独看 KDA：设备时间约 2.2×**（514 → 226 µs / 层调用，部分接受也一样）；
+- 整模对应 **TPOT −6.6%~−7.4%**；
+- 结论从 §14 的"1–3% 不值得"更正为：**megakda 在 KDA 占比 ~11% 的 decode 场景值得上**，
+  前提是 wrapper 不做任何 per-layer 主机同步。
