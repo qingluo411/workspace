@@ -322,3 +322,49 @@ decode kernel 时间约省 7.5%，叠加 launch 数 3→1 的 host 开销，
 1. 撤销 `get_state_shape()` 在融合模式下把 conv 池收窄为 3 的改动（kernel 现在直接吃 6 宽池）；
 2. vllm/vllm-cl 的 megakda 分支 rebase 到当前 release（`b7b7a5990d` / `c3be0f8`），
    vllm-cl wrapper 里 `_need("conv_pool", ..., 3, width)` 的 3 行假设要放宽为 `>=3`。
+
+## 14. 整模验证：修复后（2026-12-03，32×4K / 512 / C8，EP4 + MTP3）
+
+接入改动（均在本地 wip 分支，未推送）：
+
+- `vllm` `wip-megakda-20261202` rebase 到 `b7b7a5990d`，并**撤销** conv 池收窄
+  （kernel 现在直接吃 6 宽 serving 池），commit `390c8b2677`；
+- `vllm-cl` `wip-megakda-20261202` rebase 到 `c3be0f8`，wrapper 的 conv 池校验
+  从"恰好 3 行"放宽为 `>=3`，commit `6c18ce0`；
+- kernel `megakda-20261203`（`9762f56f5`）、pytorch `megakda-20261203`（release + aten op）。
+
+启动确认融合路径生效：`[fused-chain] H=8 B=8 N=32 S=128 conv=(128, 6, 3072)`。
+
+### 14.1 正确性（全过）
+
+| 检查 | 结果 |
+|---|---|
+| 17 只羊 | "all except 9 run away, meaning 9 remain" ✅ |
+| 25×4 | 100 ✅ |
+| C8 同 prompt 12×12 | 8/8 含 **144** ✅ |
+| 1.6K needle | 取回 `4815162342` ✅ |
+| bench 失败 | 0/32 ×4 轮 ✅ |
+
+### 14.2 性能（warm 轮，同一服务）
+
+| 构建 | run | TTFT | TPOT | 输出吞吐 | 接受率 |
+|---|---|---:|---:|---:|---:|
+| release（无 megakda） | 2 | 941 ms | 48.7 ms | 155.3 tok/s | 54.0% |
+| megakda | 2 | 922 ms | 48.2 ms | 153.7 tok/s | 56.6% |
+| megakda | 3 | 930 ms | **45.1 ms** | **158.8 tok/s** | 61.5% |
+| megakda | 4 | 941 ms | 46.5 ms | **159.2 tok/s** | 58.4% |
+
+**结论：端到端收益只有约 1–3%，且被接受率波动（54–62%）掩盖**，远低于之前
+按"KDA 占 decode cycle 11.24%、子链 3×"推算的 6–9%。
+
+原因分析：
+
+1. 微基准里的 3× 含**每次调用的 host 同步开销**（3 次 launch+sync vs 1 次），
+   而整模里三个 KDA 算子是**异步入队、与后续算子重叠**的，host 开销本来就不在关键路径上；
+2. 融合 kernel 在 serving ABI（6 宽候选窗口 + 部分接受）下比微基准的
+   `acc=T`/3 宽路径更重；
+3. 该场景下 KDA 子链占每步 decode 时间的比例可能明显低于 11.24%（那是旧构建的 4K 剖面）。
+
+因此：**megakda 在当前场景不划算**（收益 ~1–3%，且引入维护成本与新 ABI）；
+若后续要重估，应在 KDA 占比更高的场景（例如更长上下文 decode、或 KDA 层数/head 更多）
+先做 kernel-log 剖面，再决定是否继续。
