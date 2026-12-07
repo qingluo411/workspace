@@ -253,7 +253,6 @@ SERVE_CMD=(
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.85}"
   --trust-remote-code
   --port "$PORT"
-  --enable-logging-iteration-details
 )
 if [[ "$GRAPH" != "1" ]]; then
   SERVE_CMD+=(--enforce-eager)

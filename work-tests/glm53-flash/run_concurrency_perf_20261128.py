@@ -1,8 +1,7 @@
 """Concurrency scaling matrix for GLM-5.3-Flash (vllm bench serve).
 
-Runs 2K/10K input, fixed output length, C in {1,2,4,8} and prints
-TTFT / TPOT / ITL / E2E / throughput.  Use no-MTP for meaningful numbers;
-MTP + C>1 currently produces corrupted output (see the MTP concurrency doc).
+Runs one request wave per concurrency and records TTFT, TPOT, ITL, E2E,
+output throughput and available speculative decoding metrics.
 """
 import argparse
 import json
@@ -46,10 +45,11 @@ def run_case(base, out_root, input_len, output_len, conc, seed):
         p = subprocess.run(cmd, check=False, stdout=log, stderr=subprocess.STDOUT)
     rp = d / "result.json"
     if p.returncode != 0 or not rp.exists():
-        return {"conc": conc, "error": p.returncode}
+        return {"conc": conc, "seed": seed, "error": p.returncode}
     r = json.load(rp.open())
     return {
         "conc": conc,
+        "seed": seed,
         "elapsed_s": round(time.time() - t0, 1),
         "ttft_ms": r.get("mean_ttft_ms"),
         "tpot_ms": r.get("mean_tpot_ms"),
@@ -67,7 +67,10 @@ def main():
     ap.add_argument("--input-len", type=int, default=2048)
     ap.add_argument("--output-len", type=int, default=256)
     ap.add_argument("--concurrency", default="1,2,4,8")
-    ap.add_argument("--seed", type=int, default=20261128)
+    ap.add_argument(
+        "--seed", type=int, default=20261128,
+        help="Base dataset seed. Each concurrency uses base + concurrency.",
+    )
     ap.add_argument("--out", required=True)
     ap.add_argument("--label", default="")
     args = ap.parse_args()
@@ -76,7 +79,9 @@ def main():
 
     rows = []
     for c in [int(x) for x in args.concurrency.split(",")]:
-        row = run_case(args.base_url, out_root, args.input_len, args.output_len, c, args.seed)
+        row = run_case(
+            args.base_url, out_root, args.input_len, args.output_len, c, args.seed + c
+        )
         rows.append(row)
         print(json.dumps(row, ensure_ascii=False), flush=True)
     (out_root / "summary.json").write_text(json.dumps(rows, indent=2))
