@@ -69,3 +69,24 @@ needle 全部正常。
   页表（列 0 = conv slot，列 `accepted-1` = recurrent state slot），aten op / wrapper /
   vllm 调用同步放宽；op 级 B=2/8、accept=1..4 与 split 链逐值一致（out ≤2e-4、
   conv 0、state 0），旧的 1-D 列 0 写法在 accept>1 时 out 差 0.28–0.33，已废弃。
+
+## 6. 2026-12-07 同步 heilong-megakda 新提交
+
+`origin/heilong-megakda` 已到 `02da8db08`（chore: release megakda v1），比
+12-03 快照多出两笔 perf、两笔测试和一笔 MHC 探针（后者随后被 release commit 撤销）：
+
+| 上游提交 | 处理 | 本地落点 |
+|---|---|---|
+| `02a931190` perf: batch KDA norms and transients | cherry-pick | `c4356bb05` |
+| `328de5ddf` perf: fold beta into K in KDA recurrence | cherry-pick | `d426592e5` |
+| `9fe4ab114` / `0e1a81121` test + doc | 取文件与文档 | `40c3e2149` |
+| `9895626fb` + `02da8db08` MHC probe + 撤销 | 跳过（净零） | — |
+
+- 冲突：仅 `AGENT.md`（我们缺少其 NWS/transient 两条经验，直接取其内容）；
+  `kda_fused_chain.cpp` 与设计文档自动合并，2-D page-table 改动未受影响。
+- 上游收益（其文档）：KDA 子链 6.7%–12.5%；输出门/RMS 改为 output-only 快速数学，
+  recurrent state、decay、Q/K norm 仍走精确路径。
+- 本地复核：kernel 重建通过；2-D op 级测试 conv/state 仍逐值一致，输出差
+  `0.0039`（约 1 个 bf16 ulp，来自 output-only fast math）；新 syntest 目标
+  `kda_fused_chain_test.cpp.o` 编译通过。
+- 仍为 `VLLM_DLC_KDA_FUSED_CHAIN=0` 默认关闭；开启前仍需整模 A/B。
