@@ -52,7 +52,9 @@ class BenchCase:
 
 CORE_CASES = [
     BenchCase("short_decode_c1", "短上下文 decode / 单请求", 49, 96, 1, 1),
+    BenchCase("short_decode_c2", "短上下文 decode / 2 并发", 49, 96, 2, 2),
     BenchCase("short_decode_c8", "短上下文 decode / 8 并发", 49, 96, 8, 8),
+    BenchCase("short_decode_c16", "短上下文 decode / 16 并发", 49, 64, 16, 16),
     BenchCase("short_decode_c32", "短上下文 decode / 32 并发", 49, 64, 32, 32),
     BenchCase("short_decode_c64", "短上下文 decode / 64 并发", 49, 64, 64, 64),
     BenchCase("medium_decode_c1", "中等 prompt decode / 单请求", 860, 64, 1, 1),
@@ -66,6 +68,7 @@ EXTENDED_CASES = [
     BenchCase("ttft_8k_c1", "8K prompt / 单请求", 7800, 8, 1, 1, "extended"),
     BenchCase("ttft_16k_c1", "16K prompt / 单请求", 15800, 8, 1, 1, "extended"),
     BenchCase("ttft_32k_c1", "32K prompt / 单请求", 32000, 8, 1, 1, "extended"),
+    BenchCase("ttft_64k_c1", "64K prompt / 单请求", 64000, 8, 1, 1, "extended"),
 ]
 
 

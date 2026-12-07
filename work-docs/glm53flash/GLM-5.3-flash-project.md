@@ -1,26 +1,76 @@
-## 项目：GLM-5.3-Flash 模型适配与优化（已完成）
+## 项目：GLM-5.3-Flash 模型适配与优化（已交付，持续优化中）
 
-> 事实依据：此前整理时引用的《GLM-5.3-Flash 推理适配项目总结》、本人 2026-11-02 的问答补充，以及 2026-11-09、2026-11-10 合并的适配细节材料；沿用旧档案中未被新材料替代的实践细节。项目已完成，由云服务团队正式生产上线。
+> 最后更新：2026-12-03。原生产交付结论不变；11-23 之后的增量集中在
+> EP 专家并行、MTP=3、Host 同步治理、算子批次优化、MegaKDA 试验和 AIME
+> 精度回归二分。
+
+> 事实依据：此前整理时引用的《GLM-5.3-Flash 推理适配项目总结》、本人 2026-11-02 的问答补充，以及 2026-11-09 至 2026-12-03 合并的适配、性能、精度与排障文档；沿用旧档案中未被新材料替代的实践细节。原项目已完成并由云服务团队正式生产上线，发布后优化仍在继续。
 > 来源可用性说明（2026-11-10）：原链接所指的 `GLM-5.3-flash-project-summary.md` 当前不在本目录中，不能当作本仓库内可打开的独立证据。保留本档案已经记录的本人确认及来源归属，不补造总结文件；原始代码、日志和评测索引尚未在本次整理中重新核验。
 > 补充材料中的源码定位使用原工程内相对路径，行号沿用材料记录，不是本仓库链接；上游布局描述限于项目当时参考的 GLM5 路径，不泛化为所有 vLLM／CUDA 版本。
 > 本档案整理项目经历、职责和结果口径；下方【待补充／待核验】用于完善复现与面试材料，不改变已交付状态。
-> 对外统一使用“自研 AI 加速芯片”，不写内部代号、内部仓库名或内部算子编号。
+> 对外统一使用“自研 AI 加速芯片”，不写内部代号、内部仓库名或内部算子编号。下方工程基线与提交号仅供内部归档追溯，不用于对外材料。
 
 ### 项目概览
 
 | 字段 | 当前信息 |
 |---|---|
-| 开发与交付时间 | 原项目 2026-09-01 至 2026-10-27；截至 2026-11-02 已确认生产上线；MTP／prefix-cache／长上下文扩展验证持续至 2026-11-23。实际首次上线日期本人不掌握 |
+| 开发与交付时间 | 原项目 2026-09-01 至 2026-10-27；截至 2026-11-02 已确认生产上线；发布后 MTP／prefix-cache／长上下文／EP 优化持续至 2026-12-03。实际首次上线日期本人不掌握 |
 | 角色 | AI 框架开发工程师；独立负责本模型在既有 vLLM 硬件插件中的适配开发、插件侧性能优化、排障与发布验证 |
 | 模型与部署 | GLM-5.3-Flash-Mix，AWQ 4-bit 权重、BF16 激活，单机 8 卡（自研 AI 加速芯片），TP=8，`block_size=256`。单机配置由本人于 2026-11-20 确认 |
-| 最终软件基线 | vLLM `0.30.1rc0`、PyTorch `2.5.0` 芯片后端、自研 vLLM 插件与 AOT 算子库；模型 revision、插件及后端发布标识待补充 |
-| 发布执行路径 | 原生产发布为文本推理、V1 runner、`FULL_DECODE_ONLY`，decode 使用 graph、prefill／chunked prefill 使用 eager；后续扩展已打通 MTP、prefix-cache、async scheduling 与多 group 缓存池 |
-| 发布范围之外 | 原云服务发布不含 MTP、多模态、FP8、V2 runner、计算与通信重叠；MTP／prefix-cache 作为后续扩展完成主要链路验证，但不改写原生产交付结论。MoE router 仍使用 BF16 logits |
-| 交付与精度结果 | 云服务团队正式生产上线；OpenCompass 单轮、每题一次生成的 AIME26 结果为 30/30，与团队在 8 卡 H100 上运行同一模型的准确率一致 |
+| 最终软件基线 | 原发布为 vLLM `0.30.1rc0`、PyTorch `2.5.0` 芯片后端、自研 vLLM 插件与 AOT 算子库；当前优化线已到 RTABI `4.0.0`、驱动 `v26.2.19`，release 组合见下方“2026-12-03 最新状态” |
+| 发布执行路径 | 原生产发布为文本推理、V1 runner、`FULL_DECODE_ONLY`，decode 使用 graph、prefill／chunked prefill 使用 eager；当前后续优化线以 **EP4 + MTP3 + FULL_DECODE_ONLY** 为主，MTP／EP 均未进入原生产交付 |
+| 发布范围之外 | 原云服务发布不含 MTP、EP、多模态、FP8、V2 runner、计算与通信重叠；发布后已完成 MTP3、EP4、prefix-cache、多 group 缓存池等主要验证，但不改写原生产交付结论。MoE router 仍使用 BF16 logits |
+| 交付与精度结果 | 云服务团队正式生产上线；历史 OpenCompass 单轮、每题一次生成的 AIME26 结果为 30/30，与团队在 8 卡 H100 上运行同一模型的准确率一致。2026-12-03 CI 反馈的 AIME 回归仍在二分，不能与历史 30/30 口径混算 |
 | 验收目标 | AIME 数据集准确率与 CUDA 机器测试一致；单请求输出 token 间隔低于 70 ms |
 | 工具 | Python、C++、`py-spy`、PyTorch／vLLM profiler、芯片 profiler、隔离微基准、`pytest` |
 
 旧稿中的 vLLM `0.28.1rc0`、仅 eager、端到端精度未验证及项目进行中等描述，已由本次总结的发布基线和交付结果替代。
+
+### 2026-12-03 最新状态
+
+原生产交付仍是文本、V1 runner、`FULL_DECODE_ONLY`、无 MTP／EP。发布后的
+`release-glm53flash` 优化线已经把主要精力转到 MTP3、EP4、Host 同步和算子批次，
+并形成了一套可重复的 32×4K／512／C8 整模基线。
+
+| 项目 | 当前值 |
+|---|---|
+| 编译器／模拟器／运行时 | LLVM `5365a294`、CLsim `59a6ea7`、DLCSynapse `0dd51cda`（`v26.26.1`）、DLC_CL `5eaad72`；CRT 四个 hex 均为 `0TYD`，RTABI `4.0.0` |
+| 驱动与设备 | `Driver Version_v26.2.19`、`Api_Version_26`；8 张卡 `/dev/cltech0..7` 可见，`torch.dlc.is_available()=True` |
+| 12-03 整模 release 组合 | kernel `6dc3faf38`、pytorch `563d776895`、vllm `b7b7a5990d`、vllm-cl `c3be0f8` |
+| 本机工作区差异 | vllm-cl 本地仍在 `71443f2`，落后 `c3be0f8` 两个 GDN 优化提交；kernel 本地 HEAD 为 `bad01eb02`，安装库与 git HEAD 不能简单一一对应 |
+| 当前性能主线 | `--enable-expert-parallel --moe-ep-size 4`（EP4）、MTP3、`FULL_DECODE_ONLY`；prefill／chunked prefill 仍为 eager |
+| 最新整模结果 | 32×4K／512／C8：冷跑 TTFT `5,992 ms`、TPOT `70.3 ms`、`96.9 tok/s`；缓存命中 TTFT `941 ms`、TPOT `48.7 ms`、`155.3 tok/s`、acceptance `54.0%` |
+
+截至 12-03 的结论可以概括为：
+
+- **MTP 混批损坏已关闭**：11-28 观察到的 `HTTP 400`／乱码／`100%` acceptance
+  根因是 KDA recurrent decode 对 strided q/k/v 的越界预读；算子 `#8652`
+  修复后，vllm 临时 workaround 已回退，后续 C2/C4/C8 未再出现该故障。
+- **EP4 是当前最优专家切分**：短上下文 C16/C32 吞吐分别约 `+11.4%`／`+10.8%`，
+  2K C8 冷 TTFT 约 `-10.5%`；纯 EP8 在 2K C8 decode 反而 `-7.6%`，EP2 没有额外收益。
+- **MTP3 成为后续优化主线**：MTP3 相对 no-MTP 在短上下文 C1 吞吐约 `+38%`、
+  TPOT 约 `-30%`；MTP2 保留为较早基线，MTP5 不用于高并发。
+- **MegaKDA 只作为试验分支**：KDA 子链 op 级约 `2.2×`，整模 TPOT 约
+  `-6.6%~-7.4%`，但 release 不含该分支，且有 serving ABI 与维护成本。
+- **远端 fused decode 还未落地**：三笔提交把 target／采样／KPool／MTP drafting
+  融成固定图，profiler 下 B1 周期 `110.21 → 70.19 ms`；但默认关闭、只覆盖
+  TP4／B1..4／MTP5，本地 release 不含 `4ff7602`，不能当成生产能力。
+- **AIME 回归尚未闭环**：本地 30 题端点对比为 `19/30` vs `20/30`，未复现
+  可测准确率下降；prefix cache 会改变 prefill／state 恢复路径，是“同 build
+  输出不可复现”的根因，关闭后仍能看到好／坏 kernel 间的真实数值变化。
+
+本轮增量引用的主要文档：
+
+- `GLM-5.3-Flash_2026-11-23工作总结与后续优化计划.md`
+- `GLM-5.3-Flash_HostProfile与砍Launch复审_2026-11-28.md`
+- `GLM-5.3-Flash_Host同步优化_H1H2与ReshapeOffset_2026-11-28.md`
+- `GLM-5.3-Flash_EP专家并行开启与性能对比_2026-12-01.md`
+- `GLM-5.3-Flash_全面性能测试报告_2026-12-01.md`
+- `GLM-5.3-Flash_算子优化应用_20261202.md`
+- `GLM-5.3-Flash_32请求4Kx512_C8_EP4_性能与kernel占比_20261202.md`
+- `GLM-5.3-Flash_MegaKDA融合算子_评估与接入方案_20261202.md`、`GLM-5.3-Flash_MegaKDA分支说明_20261203.md`
+- `GLM-5.3-Flash_MTP_FusedDecode优化三提交详解_2026-12-03.md`
+- `GLM-5.3-Flash_AIME2026评测与精度二分_20261203.md`
 
 ### 项目背景与结构
 
@@ -416,8 +466,15 @@ target decode 后生成 draft token，再由 target 对 `1 + num_spec` 行做 ve
   prefix 回滚并重放 `#07 append+compress`；accepted=0、部分接受、全部接受走同一
   transaction。snapshot/restore 必须在 graph replay 外执行，不能放进被捕获的 graph。
 
-当前验证主线是 `num_speculative_tokens=1/2`；`num_spec=2` 作为发布候选配置，
-1M/C1 容量验证也使用 2。`num_spec=3/5` 只做过探索性测试，尚未形成正式验收结论。
+截至 2026-12-03，后续优化主线已转到 `num_speculative_tokens=3`：12-01 之后
+的冷 prefill 矩阵、EP4 对比、32×4K／512 整模和 12-03 release 复测均使用 MTP3。
+`num_spec=2` 保留为较早的候选与 1M/C1 容量验证配置；`num_spec=5` 在高并发下
+acceptance 会跌到约 40%，不作为服务配置。MTP 仍不在原生产交付范围内，
+“MTP3 已是优化主线”不等于“已进入原云服务发布”。
+
+11-27／11-28 曾出现 MTP 混批 `HTTP 400`／乱码／acceptance `100%` 的故障，
+根因与 MTP 语义无关，而是 KDA recurrent decode 对 strided q/k/v 的越界预读；
+算子 `#8652` 修复后 vllm 临时 workaround 已回退，详见第 14 项。
 
 ##### 9.1 代表性问题一：MTP token 分叉与 MoE FP32 累加顺序
 
@@ -549,6 +606,193 @@ acceptance 74.04%。按 target step 折算，1M/N=820 的每步成本仅比 160K
 输出吞吐差异主要来自 acceptance length 从 3.0 降到 2.0–2.5，而不是 decode kernel
 变慢。
 
+12-02 的 32 请求复测进一步修正了容量口径：KV 池大小实际由
+`max_num_seqs × max_model_len` 决定，而不是一个固定的“171K 上限”。例如
+`max_num_seqs=8 + max_model_len=131072` 时池为 `1,048,576` token（约 14 GiB）；
+`max_num_seqs=8 + max_model_len=32768` 时池为 `262,144` token，足以覆盖
+32×4K=128K 的总输入并让第二遍达到约 93.4% 命中。早期“0.80 利用率上限 171K”
+来自 `max_num_seqs=64` 的旧配置，不是模型硬上限。反过来，32 个互不相同、
+每个 128K 的请求，其前缀工作集约 4.1M token，远大于 1.05M 池，不可能第二遍
+100% 命中；64K 并发仍受 `39.9 GiB > 29.8 GiB` 的容量约束，不能与高并发短上下文
+共用一套配置。
+
+#### 11. 治理 Host 同步与 GDN 元数据（2026-11-28 至 12-01）
+
+12-01 前的 Host profile 显示，prefill 窗口 `2188.6 ms` 中有 `1927.6 ms`（约 88%）
+耗在 `aten::item` 阻塞上，固定对应 34 个 KDA 层每层一次
+`gt → index → nonzero → count_nonzero → item`。根因不是设备算子慢，而是
+`MambaPrefillCheckpointBuilder` 已在 CPU 上算过有效行，`kda.py` 又用设备侧
+`dest_indices > 0` 重新做布尔掩码过滤；布尔索引的动态 shape 必须回 host 取 count，
+每层都排空一次队列。
+
+我完成的三类改动及结果：
+
+| 优化 | 改动 | 结果 |
+|---|---|---|
+| H1：KDA checkpoint 过滤前移 | `checkpoint.py` 用 host block table 一次解析有效行与物理页，上传 compact `valid_indices`／`dest_indices`；`kda.py` 删除每层两次布尔掩码 | 同轮 prefill trace（窗口 token 数不同）：`aten::item` 阻塞 `1927.6 → 0.2 ms`，`nonzero 68 → 0`，`copy_` 阻塞 `1966.3 → 17.8 ms`；item／nonzero 的结构性变化可对齐 |
+| H2：KPool 推测快照去 D2H/H2D | `kpool_speculative.py` 复用 index tensor，`kpool_worker_slots.py` 在 host 侧生成 pool／tail rows；`DLC_KPOOL_SLOTS_CPU_CHECK=1` 做一致性校验 | 每 step H2D `22 → 2` 次；C1 预计约 `1 ms/step`，约 TPOT 2% |
+| GDN metadata 静态缓存 | GDN spec 路径只刷新变化的 state page／accepted count | 12-01 后继续合并为两个 vllm-cl 提交 |
+
+12-01 的 vllm-cl `c3be0f8` 又合入两个纯 Python 的 GDN 优化：
+
+- `3538055 DLC_GDN_SPEC_LAZY`：单请求 MTP decode 中，约 81% 的 group-step
+  状态页窗口没有移动，跳过 34 组 gather+copy；相对 `71443f2` TPOT
+  `31.38 → 31.03 ms`（`-0.35 ms/token`，4/4 负向）。
+- `c3be0f8 DLC_GDN_SHARED_ACCEPTED`：34 个 KDA group 共享同一
+  `num_accepted_tokens` buffer，每 step 的 34 次 D2D copy 降为 1 次；TPOT
+  `30.95 → 30.16 ms`（`-0.80 ms/token`，4/4 负向，区间不重叠）。
+
+这两个提交已在远端 release，但本机 vllm-cl 仍停在 `71443f2`，因此本地服务
+不包含这两项收益。尚未闭环的 Host 项主要是 `reshape_offset`／metadata blob
+合并：单次 copy 只有 0.3–4.5 µs，真正成本是每 iter 数百次 launch 和 O0 下的
+同步排队。
+
+#### 12. 开启 EP 专家并行并确定 EP4（2026-12-01 至 12-02）
+
+路由专家从 TP8 的“每 rank 288 experts × intermediate/8”改为 EP 切分后：
+
+| 配置 | 专家／rank | inter 切片 | 主要效果 |
+|---|---:|---:|---|
+| TP8（原生产） | 288 | 1/8 | decode 稳定，prefill GEMM 较窄 |
+| EP8（纯 EP） | 36 | 全量 | prefill／短并发提升，2K C8 decode `-7.6%` |
+| **EP4（推荐）** | **72** | **1/2** | 短 C16 `+11.4%`、C32 `+10.8%`，2K C8 冷 TTFT `-10.5%` |
+| EP2 | 144 | 1/4 | 比 EP4 低 3–4%，没有把均衡优势换成吞吐 |
+
+EP 的收益主要来自 prefill：每个 rank 只算 1/ep 的专家，GEMM 形状更饱满，
+2K C8 冷 TTFT 从 `7.69 s` 降到 `6.88 s`。纯 EP8 decode 变慢的原因是逐层
+allreduce 放大 hot-expert 抖动，且 bf16 partial 的舍入粒度从 TP8 的 1 次变成
+8 次；EP4 让同组两个 rank 持有同一组专家、只切 intermediate，straggler 减半，
+因此成为折中。EP2 虽然每层 max/mean 更均衡，但专家数翻倍、每次 GEMM 更窄，
+算力损失吃掉了均衡收益。
+
+EPLB 侧也做了实测：当前负载的专家偏斜是内容驱动的随机抖动（Fano 约 3.19），
+逐层 EPLB 或初始化时重排只能带来 `+0.3~1.2pp`，只有 max/mean 大于约 4 的
+持续偏斜才值得重排；W4A16 kernel 当前也没有冗余专家支持。因此没有把 EPLB
+放进主线。
+
+#### 13. 三批算子优化与 release 整模复测（2026-11-28 至 12-03）
+
+算子侧按批次接入，每批都先做 op 级静态测试，再做整模或 prefill 专项 A/B：
+
+| 批次 | 代表优化 | 验证结果 |
+|---|---|---|
+| 11-28 | `mhc_pre` prefill/decode、KDA chunk 向量化／dlc exp | 纯 prefill 段 `-16%`，mixed `-15%~-18%`；no-MTP 冷 TTFT `-15%`，C8 吞吐 `+6%` |
+| 12-01 | KPool 64K、KDA chunk C32、MoE prefill、sparse-attn KV、`mhc_pre_prefill` | `mhc_pre_prefill` 占比 `11.9% → 3.9%`（4K）、`10.9% → 3.6%`（32K），绝对时间约 `-70%`；总 cycles 约 `-8%` |
+| 12-02 上午 | `mhc_post` #8611、sparse >1M、KDA C32 流水 | 3.6K prompt prefill `2078.7 → 1949.3 ms`，约 `-6.2%`；op 级 13/13 PASS |
+| 12-02 下午 | `mhc_pre_decode` 重写、sparse attention 去 flash 路径 | op 级 `mhc_pre 8/8`、`sparse 13/13` PASS，均含 >1M 用例 |
+| 12-03 | `convert_req_index` #8693：block_table 整行 permute、TRF 流水、移位代替除法 | op 级 2/2 PASS；进入 release `6dc3faf38` |
+
+12-03 用 release 组合跑 32×4K／512／C8，得到当前最新整模基线：
+
+| 轮次 | TTFT | TPOT | ITL | 输出吞吐 | acceptance | 完成 |
+|---|---:|---:|---:|---:|---:|---:|
+| run1（冷） | 5,992 ms | 70.3 ms | 184.5 ms | 96.9 tok/s | 54.8% | 32/0 |
+| **run2（缓存命中）** | **941 ms** | **48.7 ms** | **126.8 ms** | **155.3 tok/s** | 54.0% | 32/0 |
+
+相对 12-02 同场景基线（run1 `6,075 ms / 83.2 ms / 83.4 tok/s`；run2
+`995 ms / 57.7 ms / 130.8 tok/s`），run2 TPOT 约 `-15.6%`、吞吐约 `+18.7%`。
+但这个对比混了两个变量：新增 `mhc_pre_decode`／sparse 重构／#8693，同时移除了
+MoE `#8535`（≤1024 token 回到 CMEM scatter）。#8693 自身只占 decode cycle
+约 1.5%，主要收益应归 `mhc_pre_decode`、sparse 重构和 MoE 路径回退，不能把
+`+18.7%` 全记到单一算子上。
+
+#### 14. 关闭 MTP 混批损坏：strided q/k/v 越界预读（2026-11-27 至 12-01）
+
+11-27／11-28 的现象是：只要一个 decode step 同时存在 spec 行和非 spec 行
+（另一请求在 chunk prefill），spec 行 hidden state 就变成 NaN，请求返回
+`HTTP 400 Out of range float values`，输出乱码，MTP draft 全中，acceptance
+退化为 `4.00 / 100%`。当时已排除数据、版本、prefix cache 和已测算子，
+把范围收敛到 KDA layer 的混批 spec 分支。
+
+最终根因是 `_rearr()` 在对 split projection buffer 使用时返回 strided view，
+DLC recurrent-decode kernel 的 strided preload 路径读错 lane，部分 head 产生
+NaN；混批只是让这个问题以 HTTP 400 和 100% acceptance 的形式暴露。处理分为两步：
+
+1. vllm `6500b5d` 先加临时 workaround：把 q/k/v 转成 contiguous token-major
+   再进 kernel，代价是每 2K-token prefill forward 多约 0.4 GB 拷贝。
+2. 算子 `#8652`（kernel `177afb05c`）修复 `kda_recurrent_decode` 的
+   `N<=8` NaN／越界预读后，vllm `b7b7a5990d` 回退该 workaround，恢复零拷贝路径。
+
+12-01 之后的多轮 C2/C4/C8、EP4+MTP3、32×4K／512 整模均为 0 失败，
+acceptance 稳定在 `54%~63%`，没有再出现 `100%` 退化。这个案例说明：
+acceptance 4.00 不是“draft 质量好”，而是输出已经损坏后的复读现象；
+必须同时看 HTTP 400、logprobs 和 acceptance。
+
+##### 14.1 远端 fused decode 三提交（未落地本地 release）
+
+远端 vllm-cl `release-glm53flash` 在 12-03 还有三笔连续提交
+`03bd592 → af4232c → 4ff7602`，目标是把 target、采样／rejection、KPool 和
+MTP drafting 融成一张固定图：
+
+- `03bd592`：建立 outer graph、device sampling／RNG 状态绑定、KPool device
+  transaction 和 KDA offload 兼容，先解决“能不能融成一张图”。
+- `af4232c`：capture 时只建一次 metadata 对象、replay 时一次 device 刷新；
+  KPool 从全量回滚改成 tail-only 恢复 + 单 kernel commit；多路输出合并为
+  一次 packed async D2H。
+- `4ff7602`：把固定 MTP5 推广到 K = 1..7，补 exact capture size 和奇数
+  query width 支持。
+
+文档给出的 profiler 对照是 TP4／MTP5／offload／B=1 下完整 decode 周期
+`110.21 → 70.19 ms`，但这是打开 profiler／cycle 采集的 B1 数据，不能直接
+换算生产吞吐。完整 fused runner 仍是实验路径，由 `DLC_FUSED_DECODE_GRAPH=1`
+显式开启，只覆盖 GLM5 Next、TP4／B1..4、纯 decode；不支持 prefill／混合批、
+async scheduling、EPLB、KV transfer、grammar／penalties／logprobs 等，K4..K7
+整模矩阵也未完成。当前本地 vllm-cl 不含 `4ff7602`，release 默认也不走 fused
+decode，因此只能作为后续方向记录，不能写成已交付能力。
+
+#### 15. MegaKDA 融合试验：op 级 2.2×，整模 TPOT -6.6%~-7.4%（2026-12-02 至 12-03）
+
+`heilong-megakda` 把 KDA 的 conv、recurrent 和 epilogue 融成单个
+`custom_kda_fused_chain` kernel，四个仓库各有一条 `megakda-20261203` 试验分支，
+均以各自 release 为基底；release 不含该分支，也不能直接合入。
+
+生产形状 `H=8 / B=8 / T=4 / 6 宽 conv 池` 下：
+
+| 项目 | 三段链 | fused | 结果 |
+|---|---:|---:|---|
+| op 级 amortized，accept=4 | 514.5 µs/call | **226.2 µs/call** | **2.27×** |
+| op 级 amortized，accept=2 | 513.3 µs/call | **233.9 µs/call** | **2.19×** |
+| 整模 32×4K／512／C8 warm TPOT | 48.7 ms | **45.1–45.5 ms** | **-6.6%~-7.4%** |
+| 整模吞吐 | 155.3 tok/s | 159.6–163.8 tok/s | +2.8%~+5.5% |
+
+最初整模只有 `1–3%`，原因是 vllm-cl wrapper 里每层做
+`starts[0].item()`／`starts[-1].item()` 偏移校验，34 层 × 2 次 D2H 同步
+正好吃掉了 megakernel 的收益；改为只在
+`VLLM_DLC_KDA_FUSED_CHAIN_DEBUG=1` 时校验（`5950bcf`）后恢复到 6–7%。
+当前仍有 `B=8,T=1` 配 6 宽池时 conv 池差 1.81 的待确认项，以及 serving
+partial-accept ABI 的维护成本；因此只保留为试验分支，不进入 release。
+
+#### 16. AIME 回归与“同 build 输出不可复现”（2026-12-03）
+
+CI 反馈 aime2026 准确率下降后，本地建立了可复现评测链路
+（`work-tests/glm53-flash/eval_aime2026_20261203.py`，30 题，逐题请求，
+提取最后一个 `\boxed{}`）。CI 实际配置是 eager、TP8、无 MTP、无 EP、
+`gpu_util 0.90`，OpenCompass `max_out_len=21248`，temperature/top_p
+取自 `generation_config.json`（1.0/0.95，随机采样）；本地另有 greedy 的
+EP4+MTP3 生产式配置，两者不能混算。
+
+在 EP4+MTP3、greedy、C8、max_tokens=16384 下：
+
+| kernel | 正确数 | 备注 |
+|---|---:|---|
+| `177afb05c`（好点） | 19/30 | 13/30 仍触及 16384 截断 |
+| `6dc3faf38`（坏点） | 20/30 | 好→坏 1 题，坏→好 2 题 |
+
+30 题样本的标准误约 9%，±1 题属于噪声，端点上没有可测的准确率下降。
+更关键的是，同一 build 连续请求的输出并不总是相同：开启 prefix cache 时
+c1 只有 3/6 prompt 的 token 序列完全一致，logprob 漂移 0.10–0.18；
+关闭 `--enable-prefix-caching` 后 c1 连续 3 次 6/6 一致、c1+c8 两次 6/6 一致。
+说明跨请求 prefix cache 命中会改变 prefill 的切块／状态恢复路径，token 级对比
+必须关闭 prefix cache 或固定缓存状态才有意义。
+
+在“关 prefix cache + eager + 无 MTP + TP8”的确定性条件下，好点与坏点
+`177afb05c → 6dc3faf38` 的 c1+c8 为 12/12 全部不同，c1#5 在第 2 个 token
+就分叉，c8#4 logprob 漂移 0.32；坏点自检 c1 6/6、c8 5/6 一致。因此两者之间
+存在真实数值行为变化，可以用该探针继续二分中间 9 个 commit。坏点上已跑通的
+算子级回归（sparse KV 含 2M 池／跨页／无效索引、convert_req_index 真实形状、
+mhc_pre/mhc_post、KDA chunk prefill C32）全部通过，说明数值变化还没有在
+现有 op 单测中表现为错误，需要按 commit 二分后再扩展形状测试。
+
 ### 验证与量化结果
 
 #### 功能、数值与交付
@@ -590,6 +834,9 @@ acceptance 74.04%。按 target step 折算，1M/N=820 的每步成本仅比 160K
 
 本组 TPOT p50 为 58.39 ms，低于性能目标中的 70 ms。引用时保留上述负载、测量方法与 p50 口径，不将其表述为每一个 token 间隔均低于 70 ms，也不将平均吞吐与 TPOT p50 互相换算。
 
+这组是 2026-11-02 的原发布单请求口径；发布后 MTP3／EP4／C8 的最新整模数字见
+“2026-12-03 最新状态”和“2026-12-03 增量验证汇总”，两者不能直接比较。
+
 #### 分阶段性能
 
 | 阶段／测例 | 结果 | 计量边界 |
@@ -621,6 +868,7 @@ replay cache 的另一组三档单并发对照中，`gap_p50` 由 63.78／74.42�
 | 早期修复后容量 | 显存利用率 0.85 时，启动日志 148,762 tokens | 早期分配与核算修复结果，不直接与后续 block 表比较 |
 | 后续生产配置容量推导 | 0.80 下报告 1,411 blocks；按 `B(L)` 推得单请求 171,776 tokens | 理论容量且没有余量，不等同该长度已满足生产时延要求 |
 | 更高显存预算外推 | 0.95 下约 1,883–1,891 blocks、约 232K tokens | 线性外推，未作为生产配置验证 |
+| 当前容量口径修正 | KV 池 = `max_num_seqs × max_model_len`；8×131072 为 `1,048,576` token（约 14 GiB），8×32768 为 `262,144` token | 12-02 复测确认；171K 是 `max_num_seqs=64` 的旧配置结果，不是模型硬上限 |
 | 已验证长序列（原发布口径） | 131,072，eager、显存利用率 0.85 | 原发布不扩张到 graph、相同长度多并发或 1M；后续解耦版本另做 1M 容量启动，完整生成未跑 |
 
 总结 §6.3 还提供了 KPool 优化后的单请求整模长上下文数字。先保留为报告结果，测量来源、配置及统计方法需要补齐：
@@ -652,13 +900,25 @@ acceptance、length 3.0 对应约 123.2 ms/step；1M random 1K 的 74.0%、lengt
 因此 1M/N=820 的 step 成本只增加约 3%，输出吞吐变化主要来自 acceptance length，
 不能用 `prefix_repetition` 的 100% acceptance 作为真实吞吐基线。
 
+#### 2026-12-03 增量验证汇总
+
+| 验证项 | 最新结果 | 口径与边界 |
+|---|---|---|
+| release 整模 32×4K／512／C8 | 冷 `5,992 ms / 70.3 ms / 96.9 tok/s`；热 `941 ms / 48.7 ms / 155.3 tok/s`、acceptance 54.0% | EP4+MTP3，`max_model_len=32768`，KV 池 262,144 token；相对 12-02 混入了“新增 3 项优化 + 移除 MoE #8535” |
+| EP4 vs TP8 | 短 C16 `+11.4%`、C32 `+10.8%`；2K C8 冷 TTFT `-10.5%`、热吞吐 `+1.9%` | MTP3、4K、`max_num_seqs=32`，单次运行；EP8 热吞吐 `-7.6%` |
+| MTP3 vs no-MTP | 短 C1 吞吐 `38.6 vs 27.9 tok/s`、TPOT `24.1 vs 34.4 ms`；短 C8 `126.4 vs 107.1 tok/s` | 冷 prefill 矩阵、cache off；MTP 主要收益在 decode，prefill TTFT 基本持平 |
+| prefix cache × 长上下文 | 32K/64K/128K 在约 90% 命中下 TTFT 分别 `3.18 / 7.31 / 19.96 s`，相对冷跑约 `7.7× / 7.6× / 7.0×` | MTP3、单请求；TPOT 基本不受 cache 影响，冷 128K 仍约 140 s |
+| Host 同步治理 | `aten::item` 阻塞 `1927.6 → 0.2 ms`；KPool H2D `22 → 2`/step；GDN 两个提交分别约 `-0.35`、`-0.80 ms/token` | H1/H2 已在 release；两个 GDN 提交在本机尚未拉取；两个 TPOT 数来自不同基线，不能直接相加 |
+| MegaKDA 试验 | KDA 子链 `2.2×`；整模 TPOT `-6.6%~-7.4%`、吞吐 `+2.8%~+5.5%` | 试验分支，不在 release；需 6 宽 conv 池与 serving partial-accept ABI |
+| AIME 回归 | 好点 `19/30`、坏点 `20/30`（16384 max_tokens） | 30 题 stderr 约 9%，±1 属噪声；CI 为随机采样，本地为 greedy，不能直接对齐 |
+
 ### 已完成项与后续边界
 
-- **已完成（原发布范围）**：文本发布范围内的模型接入、混合缓存、融合链、decode graph、两个 NaN 根因处理、发布验证及云服务交付；AIME26 已有任务评测结果。
-- **已完成（后续扩展）**：MTP eager/graph/并发/长上下文主要链路；KDA checkpoint 与 prefix-cache 接入；`num_spec=2 + graph + prefix-cache + async scheduling` 基本打通；sparse MLA/KPool/tail/KDA 独立 block pool 与 1M/C1 容量启动；32K cold/hot 命中验证。
-- **仍未完成**：完整 1M 生成、C8 长上下文、AIME26 的 MTP 口径、MTP acceptance 正式基线、KDA BF16、512K/768K 在最终解耦版本下的独立复测，以及 MTP 长上下文/高并发的正式发布验收。
+- **已完成（原发布范围）**：文本发布范围内的模型接入、混合缓存、融合链、decode graph、两个 NaN 根因处理、发布验证及云服务交付；历史 AIME26 30/30 任务评测结果保留。
+- **已完成（后续扩展）**：MTP eager/graph/并发/长上下文主要链路；KDA checkpoint 与 prefix-cache 接入；`num_spec=3 + graph + prefix-cache` 成为优化主线，async scheduling 作为组合项继续验证；sparse MLA/KPool/tail/KDA 独立 block pool 与 1M/C1 容量启动；32K cold/hot 命中；EP4 专家并行；MTP 混批损坏修复；Host H1/H2；三批算子优化；32×4K／512／C8 整模基线。
+- **仍未完成**：完整 1M 生成；64K/128K 的 C8 长上下文（容量约 39.9 GiB > 29.8 GiB）；AIME 的 MTP／EP 正式口径与 12-03 CI 回归二分；MTP acceptance 发布门槛；KDA BF16；512K/768K 在最终解耦版本下的独立复测；MegaKDA 是否合入的最终决策；远端 fused decode 的本地接入与 K4..K7／B2..4 验证。
 - **原发布范围之外**：多模态、FP8、V2 runner、计算与通信重叠；不继续列为原项目未完成项。
-- **保留的技术取舍**：MoE router 使用 BF16 logits，可能影响临界专家选择；Graph 仅覆盖 uniform decode；更高并发可能因 bucket Padding 无收益；屏障等待仍有优化空间。
+- **保留的技术取舍**：MoE router 使用 BF16 logits，可能影响临界专家选择；Graph 仅覆盖 uniform decode；更高并发可能因 bucket Padding 无收益；屏障等待仍有优化空间；EP8 的 decode straggler 与 bf16 partial 粒度问题尚未解决；EPLB 在当前内容驱动抖动下收益不足；prefix cache 会改变数值路径，严格逐 token 对比必须固定缓存状态。
 - **信息补录**：评测方法、H100 准确率对照、三处关键修改分工、验收目标及最终单请求的三项性能指标与测量条件已由本人确认；具体业务场景与首次上线日期按本人不掌握记录。后续按需补充可获得的历史对照配置、评测记录和发布标识。
 
 ### 面试深挖点
@@ -678,6 +938,18 @@ acceptance、length 3.0 对应约 123.2 ms/step；1M random 1K 的 74.0%、lengt
 
 10. 为什么一个全局 `num_blocks` 会同时放大 sparse MLA、KPool 和 tail？per-group BlockPool 改完后，1M 容量为什么从 43+ GiB 降到 29.25 GiB？
 
+11. Host profile 里 prefill 88% 的 `aten::item` 阻塞为什么不是“设备算子慢”？怎样用调用序列、trace 和 host block table 把 KDA checkpoint 的每层同步前移？为什么 `reshape_offset` 单次只有几微秒，却仍值得减少 launch 次数？
+
+12. MTP 混批为什么会出现 `HTTP 400`、乱码和 `acceptance 4.00 / 100%` 同时发生？strided q/k/v 的越界预读怎样只破坏部分 head？为什么临时 contiguous workaround 必须在算子修复后回退，怎样用 C2/C4/C8 与 acceptance 证明修复有效？
+
+13. EP4 为什么比 EP8 和 EP2 都好？prefill 的 GEMM 形状、decode 的 hot-expert straggler、bf16 partial 的舍入粒度分别怎样影响结果？为什么 `--moe-ep-size 4` 是统计上的均衡，而不是 EPLB 式的专家重排？
+
+14. MegaKDA 的 op 级 2.2× 为什么最初只换来整模 1–3%？每层 `.item()` 的 D2H 怎样吃掉 megakernel 收益？为什么 release 仍不合入，serving partial-accept ABI 与 6 宽 conv 池带来什么维护成本？
+
+15. 为什么同一 build 的 AIME 输出会因 prefix cache 而不可复现？关闭 prefix cache 后好／坏 kernel 仍然 12/12 不同说明什么？30 题、stderr 约 9% 的条件下，怎样用配对统计和 commit 二分避免把采样噪声当成精度回归？
+
+16. 远端 fused decode 的 `110.21 → 70.19 ms` 为什么不能直接换算生产吞吐？把 target／采样／KPool／drafting 放进一张固定图后，metadata 对象、KPool tail 历史、RNG 状态和地址稳定性分别需要什么保护？为什么它只支持 TP4／B1..4／MTP5 且默认关闭？
+
 ### 口述基线（文稿已更新，待本人复述）
 
 我负责将 GLM-5.3-Flash 接入 8 卡自研 AI 加速芯片的 vLLM 插件。它混合了线性注意力、稀疏 MLA、mHC 和 MoE，上游执行路径依赖目标平台无法直接使用的 Triton、TileLang 等能力。我负责插件内的模型、权重、缓存与执行接入，并提出融合算子需求，验收后接入；算子 Kernel 由算子团队实现。
@@ -688,14 +960,18 @@ acceptance、length 3.0 对应约 123.2 ms/step；1M random 1K 的 74.0%、lengt
 
 项目开发与交付在 2026-10-27 完成，截至 2026-11-02 已由云服务团队正式生产上线。AIME26 使用 OpenCompass，每题生成一次、运行一轮、`temperature=0`，由 `gpt-6-astra` 检查答案的数学等价性，结果为 30/30，与团队在 8 卡 H100 上运行同一模型的准确率一致。当前交付范围为文本、AWQ 权重、BF16 激活、V1 runner 和 decode graph，MTP、多模态等扩展不包含在这次发布中。
 
-发布后我继续完成了 MTP 扩展的主要链路：第 45 层 MTP、KDA spec verify、KPool speculative transaction、MTP graph、prefix-cache 与 async scheduling。MTP=2 下已验证 32K cold/hot 命中、1M 容量服务启动和短/长上下文输出；当前剩余的是完整 1M 生成、C8、AIME26 MTP 口径和正式 acceptance/性能验收。
+发布后我继续完成了 MTP 扩展的主要链路：第 45 层 MTP、KDA spec verify、KPool speculative transaction、MTP graph、prefix-cache 与 async scheduling。到 2026-12-03，后续优化线已推进到 RTABI 4.0.0，主线配置为 EP4 + MTP3 + `FULL_DECODE_ONLY`；32×4K／512／C8 的缓存命中轮达到 TTFT 941 ms、TPOT 48.7 ms、155.3 tok/s、acceptance 54.0%。我定位并关闭了 MTP 混批损坏（KDA recurrent decode 的 strided q/k/v 越界预读，算子 #8652 修复后回退 vllm workaround），完成了 Host H1/H2 与 GDN 元数据优化、EP4 对比、三批算子优化和 MegaKDA 试验（op 级 2.2×、整模 TPOT -6.6%~-7.4%，但未合入 release）。当前剩余的是完整 1M 生成、64K/128K 的 C8 长上下文、AIME 的 MTP／EP 正式口径与 12-03 CI 回归二分、MTP acceptance 发布门槛，以及 MegaKDA 是否合入的最终决策。
 
 ### 待补充与待核验字段
 
 | 优先项 | 仍需补充的信息 | 用途 |
 |---|---|---|
-| AIME26 评测记录 | 模型及量化 revision、OpenCompass 版本、输出长度上限、judge 配置与结果记录位置；本次问答已确认的生成次数、temperature、判分方式和 H100 对照不再列为缺项 | 固化单轮 30/30 的任务评测配置，不替代 logits 或逐 Token 数值对齐 |
-| MTP 正式验收 | 1M 完整生成、C8 长上下文、MTP AIME26、正式 acceptance/TTFT/TPOT 基线 | 区分“链路打通”与“可发布性能/精度结论” |
-| prefix-cache 冷热回归 | 3584/4096、64K/128K、不同 KDA checkpoint 实现和 graph 组合下的 cold/hot 一致性 | 不能以 1536-token 或单 prompt 结果替代完整回归 |
-| 发布记录 | 可获得的发布版本脱敏标识及实际生产配置；业务场景与首次上线日期本人不掌握，不再列为待补答项 | 固化发布基线；验收目标已明确 |
+| AIME26 历史评测记录 | 历史 30/30 的模型及量化 revision、OpenCompass 版本、输出长度上限、judge 配置与结果记录位置 | 固化历史单轮 30/30 口径，不替代 logits 或逐 Token 数值对齐 |
+| AIME 12-03 回归 | 同 build 噪声底、中间 9 个 commit 的二分结果、CI 随机采样（temp 1.0/top_p 0.95）与本地 greedy 的对齐方式 | 区分采样噪声、prefix-cache 路径差异与真实数值回归 |
+| MTP 正式验收 | 完整 1M 生成、64K/128K C8、MTP AIME、acceptance/TTFT/TPOT 发布门槛 | 已有 54–63% acceptance 和 32×4K C8 基线，但尚未形成发布级验收 |
+| 远端 fused decode | 本地接入 `03bd592/af4232c/4ff7602`；K4..K7、B2..4、关闭 profiler 后的真实吞吐；`DLC_SYN_COPY_ASYNC=O3` 时序风险 | 当前默认 `DLC_FUSED_DECODE_GRAPH=0`，只支持 TP4／B1..4／纯 decode，不能当生产能力 |
+| prefix-cache 冷热回归 | 3584/4096、64K/128K、不同 KDA checkpoint 实现和 graph 组合下的 cold/hot 一致性；严格 token 对比需固定 cache 状态 | 不能以 1536-token、单 prompt 或开启 prefix cache 的 token 对比替代完整回归 |
+| EP／EPLB 决策 | EP4 在多模型/多负载下是否稳定；EP8 straggler 与 bf16 partial 是否有算子级解法；EPLB 在持续偏斜下是否需要 | 当前 EP4 为推荐，EPLB 未进入主线 |
+| MegaKDA 决策 | `B=8,T=1` 6 宽池 conv 差 1.81 的确认；是否值得承担 serving partial-accept ABI 与四仓库分支维护 | 当前 op 级 2.2×、整模 TPOT -6.6%~-7.4%，但 release 不合入 |
+| 发布记录与工作区 | 12-03 release 组合已明确；本机 vllm-cl 仍落后 `c3be0f8` 两个 GDN 提交，kernel 安装库与 git HEAD 需单独核对；业务场景与首次上线日期本人不掌握 | 固化发布基线并避免把本地旧工作区结果当成远端 release |
 | 证据定位与表达 | 总结证据索引中的评测、Graph、NaN 和发布报告的可引用编号；本人复述后的事实与措辞修订 | 将当前材料用于后续简历和面试，不要求披露内部代码或路径 |

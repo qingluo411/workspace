@@ -36,7 +36,11 @@ metadata and output hash. The complete capture is about 561 MiB.
 
 ## Capture
 
-The opt-in hook is implemented in `vllm_cl/kpool_capture.py`; it is enabled only
+> 2026-11-25: the opt-in `vllm_cl/kpool_capture.py` hook has been removed from
+> `vllm-cl` after the data export.  This README and the captured data remain for
+> replay/history; `replay_kpool_select_topk.py` does not need the hook.
+
+The opt-in hook was implemented in `vllm_cl/kpool_capture.py`; it is enabled only
 when `DLC_KPOOL_CAPTURE_DIR` is set before the service starts. The launcher must
 pass that environment to all workers. The configuration used here was:
 
