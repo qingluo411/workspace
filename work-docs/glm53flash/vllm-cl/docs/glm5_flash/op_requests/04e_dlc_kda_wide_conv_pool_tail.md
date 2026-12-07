@@ -36,7 +36,37 @@ draft”的形状切换，下一拍会按 `window=accepted-1` 读到脏尾行，
 
 ## 3. 复现
 
-需安装上述 megakda 版本的 kernel + pytorch（当前工作区在 release 线上，未装 megakda）：
+### 3.1 构建 megakda 版本（kernel + pytorch 两仓必需）
+
+vllm / vllm-cl 不参与该 op 级用例，无需切换；但 kernel 与 pytorch 必须都是
+`megakda-20261203` 的构建，否则 `torch.dlc_kda_fused_chain` 不存在。
+
+```bash
+# 1) kernel：增量编译并 install 到 CUSTOM_KERNEL_PATH
+cd /root/workspace/DLC_Custom_Kernel
+git fetch origin && git checkout megakda-20261203      # e0b115aae
+./build.sh
+
+# 2) pytorch：重建 develop 安装
+cd /root/workspace/pytorch
+git checkout megakda-20261203                          # bd79861077
+rm -rf build/* dist/*
+USE_CUDA=0 python3 setup.py clean
+PYTORCH_BUILD_VERSION=2.5.0 PYTORCH_BUILD_NUMBER=0 \
+  USE_CUDA=0 DEBUG=0 python3 setup.py develop
+```
+
+验证 op 已注册：
+
+```bash
+/root/workspace/.venv/bin/python -c \
+  "import torch; print(hasattr(torch, 'dlc_kda_fused_chain'))"   # True
+```
+
+> 注意：kernel install 会覆盖 `/usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so`；
+> 复现完请切回 release 分支重新 `./build.sh` 恢复。
+
+### 3.2 运行
 
 ```bash
 cd /root/workspace
@@ -45,14 +75,110 @@ PYTHONPATH=/root/workspace/DLC_Custom_Kernel \
   work-tests/glm53-flash/check_kda_fused_chain_20261203.py
 ```
 
-关注最后一行 `B=8,T=1,R=6,acc=1`：
+### 3.3 预期输出（关键行）
+
+具体打印值随随机种子略有浮动，判定看量级：
 
 ```
 B  T  R  acc | out(all)  out(acc)  conv      state
-8  1  6  1   | 0.0000    0.0000    1.8125    0.000000
+8  4  6  1   | ≤0.0010   ≤0.0010   0.0000    ≤0.000030
+8  4  6  2   | ≤0.0010   ≤0.0010   0.0000    ≤0.000030
+8  4  6  3   | ≤0.0010   ≤0.0010   0.0000    ≤0.000030
+8  4  6  4   | ≤0.0010   ≤0.0010   0.0000    ≤0.000030
+8  1  6  1   | 0.0000    0.0000    1.8125    0.000000   # ← 本 issue
 ```
 
-同脚本 `B=8,T=4,R=6,acc=1..4` 的 conv 池均为 `0.0000`，说明布局与 ABI 本身正确。
+判定：
+
+- `out(all)` / `out(acc)` ≤ `1e-3`、`state` ≤ `3e-5` → 有效输出与 recurrent state 正确；
+- `T=4` 的 `conv` 必须是 `0.0000` → 说明 6 宽池布局与 ABI 正确；
+- `T=1` 的 `conv` 若仍为 `1.8` 量级 → 尾部行未定义的问题仍存在；
+  若变为 `0.0000` → 算子侧已定义尾部写回，本 issue 可关闭。
+
+### 3.4 逐行定位（可选）
+
+在脚本末尾 `print(...)` 之前插入，确认差异是否只在第 3–5 行：
+
+```python
+if (B, T, R, a) == (8, 1, 6, 1):
+    per_row = (cf - cb).abs().amax(dim=(0, 2))
+    print("per-row conv diff:", [round(float(x), 4) for x in per_row.tolist()])
+```
+
+预期形如 `[0.0, 0.0, 0.0, ~1.8, ~1.8, ~1.8]`。若第 0–2 行也非零，则问题不止尾部行，
+请直接升级为功能 bug。
+
+### 3.5 脚本全文
+
+```python
+"""Fused KDA chain vs the split conv+recurrent+gate chain (TYD).
+
+Covers the serving ABI: conv pool with 3+num_spec rows, accepted=1..T, B=1/8,
+T=1/4. Prints max-abs differences for output (all rows and accepted rows), the
+conv pool and the recurrent state.
+
+Run with the megakda builds installed:
+  PYTHONPATH=/root/workspace/DLC_Custom_Kernel python <this file>
+"""
+import itertools, os, torch
+from pytorch_test.binding.kernel_launch import KernelDesc
+dev = torch.device("dlc:0"); torch.dlc.set_device(0)
+H, D = 8, 128; SCALE = D ** -0.5
+
+def build(B, T, R, seed=11):
+    N = B*T; W = 3*H*D
+    g = torch.Generator().manual_seed(seed)
+    def rnd(s, dt, sc): return (torch.randn(s, generator=g)*sc).to(dt).to(dev)
+    d = dict(
+        x=rnd((N,W), torch.bfloat16,.4), w=rnd((4,W), torch.float32,.2),
+        g1=rnd((N,H,D), torch.bfloat16,.5), z=rnd((N,H,D), torch.bfloat16,.5),
+        beta=rnd((N,H), torch.bfloat16,.5), rate=rnd((H,), torch.float32,.2),
+        bias=rnd((H,D), torch.float32,.2), nw=torch.linspace(.5,1.5,D).to(torch.bfloat16).to(dev),
+        conv0=rnd((B+1,R,W), torch.bfloat16,.4), state0=rnd((B+1,H,D,D), torch.float32,.02),
+        slots=torch.arange(1,B+1,dtype=torch.int32,device=dev),
+        qsl=torch.arange(0,N+1,T,dtype=torch.int32,device=dev),
+    )
+    d["conv0"][0].zero_(); d["state0"][0].zero_()
+    d["conv_b"]=torch.empty_like(d["conv0"]); d["state_b"]=torch.empty_like(d["state0"])
+    d["filt"]=torch.empty_like(d["x"]); d["core"]=torch.empty_like(d["z"]); d["gated"]=torch.empty_like(d["z"])
+    return d
+
+def split(d, acc, B, T, R):
+    N=B*T
+    d["conv_b"].copy_(d["conv0"]); d["state_b"].copy_(d["state0"])
+    kd = KernelDesc("custom_kda_causal_conv_update")
+    kd.input(d["x"]).input(d["w"]).output(d["conv_b"]).input(d["slots"]).input(d["qsl"]).input(acc).output(d["filt"])
+    kd.launch(stream=torch.dlc.current_stream().dlc_stream)
+    q=d["filt"][:,:H*D].reshape(1,N,H,D).contiguous(); k=d["filt"][:,H*D:2*H*D].reshape(1,N,H,D).contiguous()
+    v=d["filt"][:,2*H*D:].reshape(1,N,H,D).contiguous()
+    torch.dlc_kda_recurrent_decode(q,k,v,d["g1"].reshape(1,N,H,D),d["beta"].reshape(1,N,H),
+        d["rate"],d["bias"],d["state_b"],d["slots"],d["qsl"],acc,lower_bound=-5.0,scale=SCALE,
+        out=d["core"].reshape(1,N,H,D))
+    torch.dlc_kda_rmsnorm_sigmoid_gate(d["core"],d["z"],d["nw"],eps=1e-5,out=d["gated"])
+    torch.dlc.synchronize()
+    return d["conv_b"].clone(), d["state_b"].clone(), d["gated"].clone()
+
+def fused(d, acc, B, T, R):
+    N=B*T
+    d["conv_b"].copy_(d["conv0"]); d["state_b"].copy_(d["state0"]); torch.dlc.synchronize()
+    out = torch.dlc_kda_fused_chain(d["x"], d["w"], d["conv_b"], d["slots"], d["qsl"], acc,
+        d["g1"], d["beta"], d["rate"], d["bias"], d["state_b"], d["z"], d["nw"],
+        torch.empty_like(d["x"]), torch.empty_like(d["z"]), lower_bound=-5.0, scale=SCALE, eps=1e-5)
+    torch.dlc.synchronize()
+    return d["conv_b"].clone(), d["state_b"].clone(), out.clone()
+
+print("B  T  R  acc | out(all)  out(acc)  conv      state")
+for B, T, R in ((1,4,3),(1,4,6),(8,4,6),(8,1,6),(8,4,3)):
+    for a in range(1, T+1):
+        d = build(B, T, R)
+        acc = torch.full((B,), a, dtype=torch.int32, device=dev)
+        cb, sb, gb = split(d, acc, B, T, R)
+        cf, sf, gf = fused(d, acc, B, T, R)
+        rows = torch.cat([torch.arange(b*T, b*T+a, device=dev) for b in range(B)])
+        out_all = (gf - gb).abs().max().item()
+        out_acc = (gf.reshape(-1,H,D)[rows] - gb.reshape(-1,H,D)[rows]).abs().max().item()
+        print(f"{B}  {T}  {R}  {a}   | {out_all:.4f}   {out_acc:.4f}   {(cf-cb).abs().max():.4f}  {(sf-sb).abs().max():.6f}")
+```
 
 ## 4. 代码分析（待算子组用逐行 dump 复核）
 
