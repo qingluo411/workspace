@@ -90,3 +90,34 @@ needle 全部正常。
   `0.0039`（约 1 个 bf16 ulp，来自 output-only fast math）；新 syntest 目标
   `kda_fused_chain_test.cpp.o` 编译通过。
 - 仍为 `VLLM_DLC_KDA_FUSED_CHAIN=0` 默认关闭；开启前仍需整模 A/B。
+
+## 7. 2026-12-07 整模验证（TP8，MTP3）
+
+配置：`--max-model-len 32768 --max-num-seqs 8 --max-num-batched-tokens 4096`，
+`{"method":"mtp","num_speculative_tokens":3}`，TP8，FULL_DECODE_ONLY。
+用新增的一次性日志确认融合路径生效：
+`[fused-chain] enabled H=8 B=8 N=32 S=128 conv_rows=6`。
+
+正确性：
+- 三个确定性 prompt（25×4、Natalia、17 只羊）在 fused=1/0 下都答对 100/72/9；
+- 8 条实时文本并发生成在 fused=1/0 下均正常，接受率 60.4% vs 60.5%；
+  因 output-only fast math，贪心输出在 42–796 字符后开始分叉（约 1 bf16 ulp
+  的 logit 差导致近 tie 翻转），语义均正确。
+
+短上下文（64 token 输入）8 并发实时文本：
+
+| 配置 | 吞吐 | 平均 TPOT | 平均 TTFT |
+|---|---:|---:|---:|
+| fused=1 | 55.7 tok/s | 123.0 ms | 1,268 ms |
+| fused=0 | 56.2 tok/s | 127.9 ms | 919 ms |
+
+TPOT 约 −3.8%，吞吐在噪声内；TTFT 受首次 capture/prefix 状态影响，未单独优化。
+
+发现的**非 megakda**问题（fused=0 同样存在）：
+- `--seed 11` 的 random 数据集会让 64-token C1 decode 从 ~78 ms/token 退化到
+  ~430–460 ms/token（split 路径同样），属数据相关的慢路径，复测标准负载时不要用它；
+- 4K 上下文 C8 decode 当前约 2.5–2.6 s/step（split 同样），远高于 12-02 基线
+  ~245 ms/step；标准 32×4K/512/C8 暂时跑不出可比数据，需要另行定位（与 megakda 无关）。
+
+启动器修正：`start_glm5_flash_vllm_cl.sh` 显式 `export VLLM_DLC_KDA_FUSED_CHAIN`
+（默认 0），避免只靠父 shell 环境导致引擎/worker 收不到开关。

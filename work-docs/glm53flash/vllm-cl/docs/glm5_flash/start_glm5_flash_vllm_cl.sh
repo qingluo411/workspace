@@ -86,6 +86,10 @@ export DLC_SYN_COPY_ASYNC="${DLC_SYN_COPY_ASYNC:-O0}"
 # processes.  Loading only `dlc` leaves the engine core on upstream code.
 export VLLM_PLUGINS="${VLLM_PLUGINS:-dlc,dlc_patches}"
 
+# Optional MegaKDA fused KDA chain (default off).  Exported here so the engine
+# core and TP workers inherit it; vLLM does not forward every parent env var.
+export VLLM_DLC_KDA_FUSED_CHAIN="${VLLM_DLC_KDA_FUSED_CHAIN:-0}"
+
 # `--profile` is consumed here so it is not forwarded to `vllm serve`.
 PROFILE="${GLM5_PROFILE:-0}"
 PROFILER_DIR="${GLM5_PROFILER_DIR:-/tmp/syn_log}"
