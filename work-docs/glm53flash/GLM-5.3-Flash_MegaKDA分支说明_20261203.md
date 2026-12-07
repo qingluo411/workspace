@@ -64,6 +64,8 @@ needle 全部正常。
   cherry-pick 4 笔 megakda 提交；无关的 `9727347`（MoE routing dump 环境透传）未带入。
 - 追加 `5af7d4d`：`kda_fused_chain_supported` 拒绝 `T+2 > conv_rows` 或非等宽批次，
   避免 3 宽 legacy/warmup 池触发 device assert。
-- 仍为 opt-in：`VLLM_DLC_KDA_FUSED_CHAIN=0` 默认关闭；开启前需重建 kernel + pytorch，
-  并确认 state page 语义（vllm 侧目前传 1-D `spec_state_indices[:,0]`，split 链传
-  2-D `[B,1+num_spec]`；融合 kernel 的 page_table 路径只有 2-D 才启用）。
+- 仍为 opt-in：`VLLM_DLC_KDA_FUSED_CHAIN=0` 默认关闭。
+- 2026-12-07 已把 state page 改为 2-D 传入并验证：kernel 接受紧凑 `[B,1+num_spec]`
+  页表（列 0 = conv slot，列 `accepted-1` = recurrent state slot），aten op / wrapper /
+  vllm 调用同步放宽；op 级 B=2/8、accept=1..4 与 split 链逐值一致（out ≤2e-4、
+  conv 0、state 0），旧的 1-D 列 0 写法在 accept>1 时 out 差 0.28–0.33，已废弃。

@@ -25,12 +25,12 @@
 | vllm-cl | `feat/glm53-logic-migration` | `54235e7` | release +16（含 merge main） | 迁移完成，待 milu 先合 main 后提 PR |
 | vllm-cl | `origin/release-glm53flash` | `b669996` | main +42 / −4 | 现网交付线，最终要被迁移分支取代 |
 | vllm-cl | `origin/milu_feat_233_261117` | `0e94a0c` | main +1 / −1 | Qwen3.5/3.6 hybrid，与我们 7 文件 23 处冲突 |
-| vllm-cl | `origin/megakda-20261203` | `5950bcf` | release(12-03) +4 | 实验线，不合 release |
+| vllm-cl | `origin/megakda-20261203` | `5950bcf` | release(12-03) +4 | 已合入 release（默认关闭） |
 | pytorch | `origin/release-glm53-flash` | `563d776895` | main +16 / −13 | #2329 三笔已单独出 PR；其余待审计 |
 | pytorch | `fix/dlc-kpool-async-h2d` | `b7697f00fd` | 单提交 PR | 已推远端，待合 |
-| pytorch | `origin/megakda-20261203` | `bd79861077` | release +1 | 实验 aten op，依赖 kernel ABI |
+| pytorch | `origin/megakda-20261203` | `bd79861077` | release +1 | 已合入 release；2-D slots 已支持 |
 | kernel | `origin/release-glm53flash-3` | `c7e136991` | main +45 / −60 | 交付线；AIME 二分未闭环 |
-| kernel | `origin/megakda-20261203` | `e0b115aae` | release(12-03) +2 | 实验线，含 serving partial-accept ABI |
+| kernel | `origin/megakda-20261203` | `e0b115aae` | release(12-03) +2 | 已合入 release-3；2-D 页表已支持 |
 | kernel | `origin/heilong-megakda` | `0e1a81121` | 算子组持续更新 | 比我们 vendored 快照多 token-page / 测试提交 |
 
 ## 2. 推荐顺序（每条独立可回滚）
@@ -171,12 +171,17 @@ state 池 >1 页；不满足自动回退三段链。
 5. 分支基底已落后：kernel release 到 `c7e136991`、vllm-cl release 到 `b669996`，
    合入前必须 rebase 并重跑整模。
 
-### 5.4 去留建议
+### 5.4 合入状态（2026-12-07）
 
-- **不合并进 `release-glm53flash(-3)`**，继续留在 `megakda-20261203`；
-- 若决定产品化，走独立评审链：kernel 上游 PR → pytorch op PR → vllm hook →
-  vllm-cl wrapper，并补齐 prefill 不支持时的回退说明；
-- 若长期不产品化，在下一个 release 周期删除分支，避免 4 仓各留一条漂移线。
+- 已合入四个 release 分支（kernel `807f62fa4`、pytorch `29c7a36bde`、
+  vllm `9e69f9e2be`、vllm-cl 4 笔 + `5af7d4d`），仍为 `VLLM_DLC_KDA_FUSED_CHAIN=0`
+  默认关闭；
+- state page 已改为 2-D `[B,1+num_spec]` 传入（kernel `3cede1b49`、
+  pytorch `7e97a4a4e1`、vllm `fd9b33732b`、vllm-cl `f0c87d0`），op 级
+  B=2/8、accept=1..4 与 split 链逐值一致；旧 1-D 写法在 accept>1 时 out 差
+  0.28–0.33；
+- 开启前仍需整模 A/B（fused vs split）+ 32×4K/512/C8 性能复测；prefill 仍走
+  原三段链，不做回退以外的覆盖。
 
 ## 6. fused decode（P6，已在 release 中但默认关闭）
 
