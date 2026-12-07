@@ -146,3 +146,5 @@ partial-accept ABI"`（+ `9fe4ab114`、`0e1a81121` 两个测试提交），修�
 - 3 宽池 + 部分接受仍不一致，属 kernel 文档保留的 legacy 窄 ABI 语义（非线上用法）；
 - **待算子组确认**：`B=8, T=1` 配 6 宽池时 conv 池写回仍与 split 链差 1.81；
   T=1 不是 MTP verify 形状（恒为 1+num_spec），优先级低，但建议顺手看一眼。
+
+> 2026-12-07：`B=8,T=1,R=6` 的尾部行差异已单独提单，见 `04e_dlc_kda_wide_conv_pool_tail.md`。
