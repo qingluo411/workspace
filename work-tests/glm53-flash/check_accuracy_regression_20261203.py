@@ -93,7 +93,9 @@ def main():
         for i, (a, b) in enumerate(zip(out[section], base[section])):
             if a["tokens"] != b["tokens"]:
                 first = next((k for k, (x, y) in enumerate(zip(a["tokens"], b["tokens"])) if x != y), None)
-                print(f"[{section}#{i}] TOKEN DIVERGENCE at {first}: {a['tokens'][:6]} vs {b['tokens'][:6]}")
+                lo = max(0, (first or 0) - 3)
+                print(f"[{section}#{i}] TOKEN DIVERGENCE at {first}: "
+                      f"{a['tokens'][lo:lo+8]} vs {b['tokens'][lo:lo+8]}")
                 bad += 1
                 continue
             d = max(abs(x - y) for x, y in zip(a["logprobs"], b["logprobs"]))
