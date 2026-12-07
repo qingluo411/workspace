@@ -47,3 +47,23 @@ needle 全部正常。
 3. `B=8, T=1` 配 6 宽池时 conv 池仍差 1.81（非 MTP 形状），已记在 04d 待算子组确认。
 4. 关键坑：**任何 per-layer 主机同步（`.item()`/`.to("cpu")`/`tolist()`）都会吃掉这 2.2× 的收益**；
    `5950bcf` 就是修这个（之前整模只有 1–3%）。
+
+## 5. 2026-12-07 合入 release
+
+| 仓库 | release 分支 | 合入方式 | HEAD |
+|---|---|---|---|
+| `DLC_Custom_Kernel` | `release-glm53flash-3` | merge `origin/megakda-20261203`（无冲突） | `807f62fa4` |
+| `pytorch` | `release-glm53-flash` | merge（无冲突） | `29c7a36bde` |
+| `vllm` | `release-glm53flash` | merge（无冲突） | `9e69f9e2be` |
+| `vllm-cl` | `release-glm53flash` | release 已 rebase，改为 cherry-pick 4 笔 | `952a2ec..8d355b4` + `5af7d4d` |
+
+说明：
+
+- vllm-cl 的 release 在 12-03 后被重写，`megakda-20261203` 与它只共享 `e3975f2`；
+  直接 merge 会重放 `71443f2/3538055/c3be0f8` 三笔旧提交（4 处冲突），因此只
+  cherry-pick 4 笔 megakda 提交；无关的 `9727347`（MoE routing dump 环境透传）未带入。
+- 追加 `5af7d4d`：`kda_fused_chain_supported` 拒绝 `T+2 > conv_rows` 或非等宽批次，
+  避免 3 宽 legacy/warmup 池触发 device assert。
+- 仍为 opt-in：`VLLM_DLC_KDA_FUSED_CHAIN=0` 默认关闭；开启前需重建 kernel + pytorch，
+  并确认 state page 语义（vllm 侧目前传 1-D `spec_state_indices[:,0]`，split 链传
+  2-D `[B,1+num_spec]`；融合 kernel 的 page_table 路径只有 2-D 才启用）。
