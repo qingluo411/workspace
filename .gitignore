@@ -22,6 +22,11 @@ wheels/
 # Legacy simulator retained for rollback; not part of the active build.
 /DLCsim/
 /log/
+
+# Local standalone repository and dataset.
+/AstrBot/
+/data/
+
 *.so
 *.whl
 *.tar.gz
