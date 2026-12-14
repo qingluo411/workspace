@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="560" viewBox="0 0 1200 560">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L9,3 z" fill="#536273"/>
+    </marker>
+    <style>
+      .title { font: 700 24px Arial, sans-serif; fill: #17212b }
+      .label { font: 600 17px Arial, sans-serif; fill: #17212b }
+      .small { font: 14px Arial, sans-serif; fill: #536273 }
+      .box { fill: #f5f8fb; stroke: #536273; stroke-width: 2; rx: 8 }
+      .fusion { fill: none; stroke: #2e7d6b; stroke-width: 3; stroke-dasharray: 10 7; rx: 16 }
+      .boundary { fill: #fff8eb; stroke: #c1832b; stroke-width: 2; stroke-dasharray: 6 5; rx: 8 }
+      .arrow { fill: none; stroke: #536273; stroke-width: 2.5; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <text x="600" y="38" text-anchor="middle" class="title">KDA dataflow and fusion boundaries</text>
+  <text x="600" y="63" text-anchor="middle" class="small">dashed green groups indicate fused on-chip execution</text>
+
+  <rect x="35" y="105" width="235" height="72" class="box"/>
+  <text x="152" y="134" text-anchor="middle" class="label">Input tokens</text>
+  <text x="152" y="157" text-anchor="middle" class="small">Q / K / V projections</text>
+
+  <rect x="300" y="78" width="515" height="175" class="fusion"/>
+  <text x="325" y="105" class="label" fill="#2e7d6b">Chunked prefill fusion</text>
+  <rect x="330" y="125" width="140" height="70" class="box"/>
+  <text x="400" y="153" text-anchor="middle" class="label">Causal conv</text>
+  <text x="400" y="176" text-anchor="middle" class="small">sliding window</text>
+  <rect x="505" y="125" width="140" height="70" class="box"/>
+  <text x="575" y="153" text-anchor="middle" class="label">Recurrent update</text>
+  <text x="575" y="176" text-anchor="middle" class="small">state transition</text>
+  <rect x="680" y="125" width="110" height="70" class="box"/>
+  <text x="735" y="153" text-anchor="middle" class="label">Gate + norm</text>
+  <text x="735" y="176" text-anchor="middle" class="small">epilogue</text>
+  <path d="M270 141 L325 141" class="arrow"/>
+  <path d="M470 160 L500 160" class="arrow"/>
+  <path d="M645 160 L675 160" class="arrow"/>
+
+  <rect x="855" y="105" width="300" height="72" class="boundary"/>
+  <text x="1005" y="134" text-anchor="middle" class="label">Checkpoint boundary</text>
+  <text x="1005" y="157" text-anchor="middle" class="small">save / restore at chunk end</text>
+  <path d="M815 160 L850 141" class="arrow"/>
+
+  <rect x="300" y="325" width="515" height="175" class="fusion"/>
+  <text x="325" y="352" class="label" fill="#2e7d6b">Single-token decode fusion</text>
+  <rect x="330" y="372" width="140" height="70" class="box"/>
+  <text x="400" y="400" text-anchor="middle" class="label">State gather</text>
+  <text x="400" y="423" text-anchor="middle" class="small">request slots</text>
+  <rect x="505" y="372" width="140" height="70" class="box"/>
+  <text x="575" y="400" text-anchor="middle" class="label">Recurrent step</text>
+  <text x="575" y="423" text-anchor="middle" class="small">state stays on-chip</text>
+  <rect x="680" y="372" width="110" height="70" class="box"/>
+  <text x="735" y="400" text-anchor="middle" class="label">Output</text>
+  <text x="735" y="423" text-anchor="middle" class="small">transform</text>
+  <path d="M470 407 L500 407" class="arrow"/>
+  <path d="M645 407 L675 407" class="arrow"/>
+
+  <rect x="855" y="352" width="300" height="72" class="boundary"/>
+  <text x="1005" y="381" text-anchor="middle" class="label">State scatter boundary</text>
+  <text x="1005" y="404" text-anchor="middle" class="small">write back / migrate by runtime</text>
+  <path d="M815 407 L850 388" class="arrow"/>
+
+  <path d="M152 177 C152 285, 400 280, 400 367" class="arrow"/>
+  <text x="165" y="274" class="small">next decode step</text>
+  <path d="M1005 177 C1005 250, 1005 270, 1005 347" class="arrow"/>
+  <text x="1020" y="270" class="small">runtime scheduling</text>
+</svg>
