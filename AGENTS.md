@@ -357,7 +357,7 @@ B 插件基于主线按功能迁入发布版实现。发布插件 122 个文件�
 
 ### 8.2 运行配置和回退
 
-完整 TP8 命令见 [README](README.md)。验收服务监听 `127.0.0.1:18953`，旧发布指南示例使用 `18005`。先用 `fuser /dev/cltech[0-7]` 和 `ss -ltn` 检查资源，再为本次实验选择端口和新的结果前缀。
+完整 TP8 命令见 [README](README.md)。验收服务监听 `127.0.0.1:18953`，旧发布指南示例使用 `18005`。先用 `cltech_smi` 和 `ss -ltn` 检查资源，再为本次实验选择端口和新的结果前缀。
 
 | 场景 | 设置和验证依据 |
 |---|---|
@@ -404,8 +404,8 @@ B 插件基于主线按功能迁入发布版实现。发布插件 122 个文件�
 - `work-docs/glm53flash/` 归档 GLM 设计、发布资料、`pr/` 草稿与验证记录。`work-tests/glm53-flash/` 存放评测、压测和回放源码。原始归档不搬回插件发布分支。插件内的 `docs/mtp_dlc_graph.md` 和 `docs/kda_native_offload.md` 是随代码维护的使用说明。
 - `work-docs/` 还包含 `async-d2h`、`fp8_kvcache`、`hy4-preview`、`kimi-k3-int4` 和 `pytorch`。`work-tests/` 另有 `mtp`、`async-d2h`、`fp8_kvcache`、`kimi_k3`、`chiptest_round4_basic`。单卡 HBM 测试先读 [D2D 核查说明](work-tests/chiptest_round4_basic/README.md)，区分原基线、独立 `copy_` 和已修订的基准仓库。
 - 根仓库按 [文档规则](work-docs/.gitignore) 和 [测试规则](work-tests/.gitignore) 追踪纯文档、源码及必要静态资源。日志、测量数据、trace、张量和归档包留在本机。按路径检查 `git status --short`、`git check-ignore -v` 和 `git ls-files`，避免批量添加 capture/results/reports 或嵌套仓库。
-- `data/` 包含 AIME 输入、GLM 集成和 chiptest 工作树。`AstrBot/` 独立维护。`chiptest_round4_basic/` 也是独立仓库，可能在根目录显示为未跟踪。不要把它当成普通测试文件目录添加到根仓库。
-- 核查时 12 月 14 日迁移文档、整模脚本、Issue 草稿、单卡 HBM 核查目录及本机团队规范尚未进入根仓库当前提交。新克隆上缺少这些文件时，先检查当前分支和本地归档。
+- `data/` 包含 AIME 输入、GLM 集成和 chiptest 工作树。`AstrBot/` 独立维护。根目录下的 `chiptest_round4_basic/` 是独立仓库，已按完整路径忽略。根仓库只管理 `work-tests/chiptest_round4_basic/` 下的说明和独立检查脚本。
+- 迁移方案第 9 节保留验收提交与 PR #308 的编号映射。已提交的 MegaKDA 与 GLM 插件需求参见第 0 节的 GitHub Issue，旧版迁移草稿只供追溯。
 
 ### 10.2 Git 与 GitHub
 

@@ -23,8 +23,9 @@ wheels/
 /DLCsim/
 /log/
 
-# Local standalone repository and dataset.
+# Local standalone repositories, datasets and integration worktrees.
 /AstrBot/
+/chiptest_round4_basic/
 /data/
 
 *.so

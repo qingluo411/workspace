@@ -12,7 +12,7 @@
 | 查看测试与性能 | [迁移验收报告](work-docs/glm53flash/GLM-5.3-Flash_vLLM与vllm-cl迁移验收报告_2026-12-14.md) · [发布版压测方法](work-tests/glm53-flash/README.md) |
 | 查找其他项目 | [设计与排障记录](work-docs/) · [测试脚本](work-tests/) |
 
-文中的路径相对 `/root/workspace`。本机的 `data/` 包含额外工作树、wheel 和测量结果。12 月 14 日迁移材料、整模对照脚本和单卡 HBM 核查说明尚未随根仓库提交，单独克隆时这些链接可能不可用。
+文中的路径相对 `/root/workspace`。本机的 `data/` 包含额外工作树、wheel 和测量结果。根仓库保留迁移资料、整模对照脚本和单卡 HBM 核查说明。复现实测还需对应的组件源码、模型权重和本机数据。
 
 ## 先选对工作目录
 
@@ -81,7 +81,7 @@ cat /usr/local/chipltech/simulator/lib/dlc_crt.rtabi
 
 ### 复现本机集成版服务
 
-下例使用 **B 的主线引擎和已验收的 Python 3.10 wheel 解包目录**。启动前用 `fuser /dev/cltech[0-7]` 和 `ss -ltn` 确认 8 张卡和本机端口 18953 可用。命令在子 shell 以前台方式运行，不修改系统安装。仅对已信任的本地模型启用 `--trust-remote-code`。
+下例使用 **B 的主线引擎和已验收的 Python 3.10 wheel 解包目录**。启动前用 `cltech_smi` 和 `ss -ltn` 确认 8 张卡和本机端口 18953 可用。命令在子 shell 以前台方式运行，不修改系统安装。仅对已信任的本地模型启用 `--trust-remote-code`。
 
 ```bash
 (
