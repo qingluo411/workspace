@@ -1,7 +1,7 @@
 [project]
 name = "workspace"
 version = "0.1.0"
-description = "Add your description here"
+description = "Build, test, and deployment tools for the DLC/TYD accelerator software stack"
 readme = "README.md"
 authors = [
     { name = "qingluo", email = "qingluo@chipltech.com" }
