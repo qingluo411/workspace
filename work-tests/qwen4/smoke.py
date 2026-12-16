@@ -2,9 +2,9 @@
 
 import argparse
 import json
-from pathlib import Path
 import os
 import time
+from pathlib import Path
 
 
 def main():
@@ -19,13 +19,21 @@ def main():
     p.add_argument(
         "--inputs", type=json.loads, default=[[16, 11, 220, 17, 11, 220, 18, 11]]
     )
+    p.add_argument("--cases", type=Path)
+    p.add_argument("--indices", type=json.loads)
+    p.add_argument("--suite", action="store_true")
     args = p.parse_args()
+    if args.cases:
+        cases = json.loads(args.cases.read_text())
+        args.inputs = [cases[i]["ids"] for i in args.indices]
     start = time.monotonic()
     model = LLM(
         model=os.environ["Q_MODEL"],
         dtype="bfloat16",
         seed=123,
-        tensor_parallel_size=4,
+        tensor_parallel_size=len(
+            os.environ.get("DLC_VISIBLE_DEVICES", "0,1,2,3").split(",")
+        ),
         max_model_len=args.length,
         max_num_batched_tokens=args.budget,
         max_num_seqs=args.max_seqs,
@@ -42,6 +50,16 @@ def main():
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )
+    if os.environ.get("Q_ISOLATION") == "1":
+        from isolation import run
+
+        run(model, args)
+    if args.suite:
+        if os.environ.get("QWEN4_TRACE_DIR"):
+            model.generate([dict(prompt_token_ids=ids) for ids in args.inputs], p)
+        from suite import run_suite
+
+        return run_suite(model, args)
     begin = time.monotonic()
     outputs = model.generate([dict(prompt_token_ids=ids) for ids in args.inputs], p)
     rows = []
