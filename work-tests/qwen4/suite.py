@@ -27,12 +27,12 @@ def run_suite(model, args):
         result = []
         for o in outs:
             item = o.outputs[0]
-            record = dict(
-                ids=list(item.token_ids),
-                stop=item.finish_reason,
-                text=item.text,
-                cached=o.num_cached_tokens,
-            )
+            record = {
+                "ids": list(item.token_ids),
+                "stop": item.finish_reason,
+                "text": item.text,
+                "cached": o.num_cached_tokens,
+            }
             if teacher:
                 prompt = o.prompt_logprobs[-32:]
                 assert len(prompt) == 32 and all(prompt)
@@ -44,12 +44,12 @@ def run_suite(model, args):
         with (args.run / "suite.jsonl").open("a") as f:
             f.write(
                 json.dumps(
-                    dict(
-                        label=label,
-                        n=[len(b) for b in batch],
-                        elapsed=elapsed,
-                        rows=result,
-                    ),
+                    {
+                        "label": label,
+                        "n": [len(b) for b in batch],
+                        "elapsed": elapsed,
+                        "rows": result,
+                    },
                     ensure_ascii=False,
                     allow_nan=False,
                 )
@@ -61,9 +61,10 @@ def run_suite(model, args):
         return result
 
     if os.getenv("Q_SUITE", "all") in ("teacher", "all"):
-        for i in range(0, len(rows), 4):
+        width = int(os.environ.get("Q_WIDTH", "4"))
+        for i in range(0, len(rows), width):
             batch = []
-            for row in rows[i : i + 4]:
+            for row in rows[i : i + width]:
                 ref = json.loads((root / "R1-T2" / f"{row['id']}.json").read_text())
                 assert row["ids"] == ref["input_ids"]
                 batch.append(row["ids"] + [t["top5"][0] for t in ref["tokens"]])

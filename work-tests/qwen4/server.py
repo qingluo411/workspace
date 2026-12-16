@@ -1,0 +1,233 @@
+"""Launch an isolated loopback API, exercise it and tear down only this process group."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import requests
+
+root = Path(sys.argv[1])
+port = int(os.environ.get("Q_PORT", "18844"))
+url = f"http://127.0.0.1:{port}"
+model = "Qwen4-35B-A3B"
+
+
+def post(endpoint, payload, status=200):
+    response = requests.post(
+        url + endpoint, json={"model": model, **payload}, timeout=180
+    )
+    assert response.status_code == status, (
+        endpoint,
+        response.status_code,
+        response.text[:450],
+    )
+    return response.json()
+
+
+def exercise():
+    rows = json.loads((root.parent / "M1-preflight/cases2/T0.json").read_text())
+
+    def save(kind, data):
+        with (root / "api.jsonl").open("a") as f:
+            print(json.dumps([kind, data], ensure_ascii=False), file=f)
+        print("api", kind, repr(data)[:135], flush=True)
+
+    for i, row in enumerate(rows):
+        params = {
+            "messages": row["messages"],
+            "chat_template_kwargs": {
+                "reasoning_effort": row["effort"],
+                "preserve_thinking": True,
+            },
+            "add_generation_prompt": True,
+        }
+        try:
+            tokens = post("/tokenize", params)["tokens"]
+            save("encoded", [i, len(tokens), tokens == row["ids"], tokens[:55]])
+        except AssertionError as e:
+            save("encoding-error", [i, str(e)])
+    for effort in ("off", "high"):
+        row = rows[1 if effort == "off" else 2]
+        params = {
+            "messages": row["messages"],
+            "temperature": 0,
+            "max_tokens": 16,
+            "chat_template_kwargs": {"reasoning_effort": effort},
+        }
+        plain = post("/v1/chat/completions", params)
+        choice = plain["choices"][0]
+        save(effort, choice)
+        direct = post(
+            "/v1/completions",
+            {"prompt": row["ids"], "temperature": 0, "max_tokens": 16},
+        )
+        save(
+            "direct",
+            [
+                direct["choices"][0]["text"],
+                plain["usage"]["prompt_tokens"],
+                len(row["ids"]),
+            ],
+        )
+        with requests.post(
+            url + "/v1/chat/completions",
+            json=dict(params, model=model, stream=True),
+            stream=True,
+            timeout=120,
+        ) as response:
+            merged = ""
+            done = False
+            for raw in response.iter_lines():
+                if not raw.startswith(b"data: "):
+                    continue
+                if raw == b"data: [DONE]":
+                    done = True
+                    break
+                msg = json.loads(raw[6:])["choices"][0]["delta"]
+                merged += msg.get("content") or ""
+            save("stream", [merged == choice["message"]["content"], done, merged])
+    for prompt in [[], [16] * 4097]:
+        r = requests.post(
+            url + "/v1/completions",
+            json={"prompt": prompt, "model": model, "temperature": 0, "max_tokens": 1},
+            timeout=45,
+        )
+        save("negative", [len(prompt), r.status_code, r.text[:180]])
+    with requests.post(
+        url + "/v1/completions",
+        json={
+            "prompt": [16, 11, 17, 11, 18, 11],
+            "model": model,
+            "max_tokens": 160,
+            "temperature": 0,
+            "stream": True,
+        },
+        stream=True,
+        timeout=90,
+    ) as response:
+        save(
+            "cancel",
+            [
+                response.status_code,
+                next(response.iter_lines())[:90].decode(errors="replace"),
+            ],
+        )
+
+    def complete(i):
+        start = time.monotonic()
+        out = post(
+            "/v1/completions",
+            {
+                "prompt": rows[1 + i % 6]["ids"],
+                "temperature": 0,
+                "max_tokens": 3,
+                "ignore_eos": True,
+            },
+        )
+        return [
+            i,
+            out["choices"][0]["text"],
+            out["usage"]["completion_tokens"],
+            time.monotonic() - start,
+        ]
+
+    with ThreadPoolExecutor(4) as pool:
+        for i in range(int(os.getenv("Q_API_BATCHES", "6"))):
+            n = (1, 2, 4)[i % 3]
+            save("mixed", list(pool.map(complete, range(i, i + n))))
+    save(
+        "natural",
+        post(
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "user", "content": "只输出一个数字，1+1等于几？"}
+                ],
+                "chat_template_kwargs": {"reasoning_effort": "off"},
+                "temperature": 0,
+                "max_tokens": 48,
+            },
+        )["choices"][0],
+    )
+    save("final", requests.get(url + "/health", timeout=10).status_code)
+
+
+def main():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", port))
+    args = [
+        sys.executable,
+        "-B",
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        os.environ["Q_MODEL"],
+        "--served-model-name",
+        model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--tensor-parallel-size",
+        "4",
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "4096",
+        "--max-num-batched-tokens",
+        "512",
+        "--max-num-seqs",
+        "4",
+        "--block-size",
+        "256",
+        "--no-enable-prefix-caching",
+        "--no-async-scheduling",
+        "--mamba-ssm-cache-dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.8",
+        "--enforce-eager",
+        "--trust-remote-code",
+        "--chat-template-content-format",
+        "string",
+        "--kernel-config",
+        '{"enable_jit_warmup":false}',
+    ]
+    (root / "command.json").write_text(json.dumps(args))
+    with (root / "server.log").open("w") as f:
+        proc = subprocess.Popen(
+            args, start_new_session=True, stdout=f, stderr=subprocess.STDOUT
+        )
+        try:
+            deadline = time.monotonic() + 360
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"server exited {proc.returncode}")
+                try:
+                    if requests.get(url + "/health", timeout=2).ok:
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(2)
+            else:
+                raise TimeoutError("server health check expired")
+            exercise()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=40)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            print("server status", proc.returncode, flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -19,19 +19,24 @@ def report(root):
             ref = torch.load(before, map_location="cpu", weights_only=True)
             batch = torch.load(after, map_location="cpu", weights_only=True)
             row = [before.stem]
-            for index, x in enumerate(batch.chunk(4)):
+            for index, x in enumerate(batch.split(len(ref))):
                 if prefix == "same" or index in (1, 2):
                     row.append(metrics(x, ref)[1])
             rows.append(row)
         reports[prefix] = rows
-        print(prefix, [x for x in rows if max(x[1:]) > 0.0001][:10], flush=True)
+        print(
+            prefix,
+            [x for x in rows if len(x) > 1 and max(x[1:]) > 0.0001][:10],
+            flush=True,
+        )
     (root / "isolation.json").write_text(json.dumps(reports, indent=2))
 
 
 def run(model, args):
     from vllm import SamplingParams
 
-    x = [16, 11, 220, 17, 11, 220, 18, 11]
+    ref = json.loads((args.run.parent / "R1-T2/3-13.json").read_text())
+    x = ref["input_ids"] + [t["top5"][0] for t in ref["tokens"]]
     p = SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, logprobs=5)
     for label, inputs in [
         ("alone", [x]),
@@ -40,7 +45,7 @@ def run(model, args):
     ]:
         (args.run / "capture").write_text(label)
         outputs = model.generate(
-            [dict(prompt_token_ids=item) for item in inputs], p, use_tqdm=False
+            [{"prompt_token_ids": item} for item in inputs], p, use_tqdm=False
         )
         print(
             "isolation",

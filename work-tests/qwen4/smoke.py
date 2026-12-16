@@ -22,6 +22,7 @@ def main():
     p.add_argument("--cases", type=Path)
     p.add_argument("--indices", type=json.loads)
     p.add_argument("--suite", action="store_true")
+    p.add_argument("--prefix", action="store_true")
     args = p.parse_args()
     if args.cases:
         cases = json.loads(args.cases.read_text())
@@ -37,8 +38,17 @@ def main():
         max_model_len=args.length,
         max_num_batched_tokens=args.budget,
         max_num_seqs=args.max_seqs,
+        **(
+            {
+                "scheduler_cls": "vllm_cl.qwen4.scheduler.Qwen4Scheduler",
+                "long_prefill_token_threshold": 512,
+            }
+            if os.getenv("Q_FIXED") == "1"
+            else {}
+        ),
         block_size=256,
-        enable_prefix_caching=False,
+        enable_prefix_caching=args.prefix,
+        **({"mamba_cache_mode": "align"} if args.prefix else {}),
         enforce_eager=True,
         trust_remote_code=True,
         mamba_ssm_cache_dtype="bfloat16",
@@ -54,24 +64,32 @@ def main():
         from isolation import run
 
         run(model, args)
+    if os.environ.get("Q_LONG") == "1":
+        from long_context import run
+
+        return run(model, args)
+    if args.prefix and os.environ.get("Q_PREFIX_SUITE") == "1":
+        from prefix_check import run
+
+        return run(model, args)
     if args.suite:
         if os.environ.get("QWEN4_TRACE_DIR"):
-            model.generate([dict(prompt_token_ids=ids) for ids in args.inputs], p)
+            model.generate([{"prompt_token_ids": ids} for ids in args.inputs], p)
         from suite import run_suite
 
         return run_suite(model, args)
     begin = time.monotonic()
-    outputs = model.generate([dict(prompt_token_ids=ids) for ids in args.inputs], p)
+    outputs = model.generate([{"prompt_token_ids": ids} for ids in args.inputs], p)
     rows = []
     for o in outputs:
         t = o.outputs[0]
         rows.append(
-            dict(
-                text=t.text,
-                ids=list(t.token_ids),
-                stop=t.finish_reason,
-                logp=[{k: v.logprob for k, v in d.items()} for d in t.logprobs],
-            )
+            {
+                "text": t.text,
+                "ids": list(t.token_ids),
+                "stop": t.finish_reason,
+                "logp": [{k: v.logprob for k, v in d.items()} for d in t.logprobs],
+            }
         )
     print("Qwen4 result", time.monotonic() - begin, repr(rows)[:400], flush=True)
     (args.run / "result.json").write_text(
