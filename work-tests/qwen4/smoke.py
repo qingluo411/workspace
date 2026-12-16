@@ -27,6 +27,16 @@ def main():
     if args.cases:
         cases = json.loads(args.cases.read_text())
         args.inputs = [cases[i]["ids"] for i in args.indices]
+    replay_schedule = os.getenv("Q_REPLAY_SCHEDULER") == "1"
+    if replay_schedule and (
+        args.prefix
+        or os.getenv("Q_MTP")
+        or os.getenv("Q_ASYNC")
+        or args.budget <= args.max_seqs
+    ):
+        raise ValueError(
+            "Qwen4 replay schedule needs synchronous, non-speculative requests without prefix reuse"
+        )
     start = time.monotonic()
     model = LLM(
         model=os.environ["Q_MODEL"],
@@ -54,10 +64,14 @@ def main():
         max_num_seqs=args.max_seqs,
         **(
             {
-                "scheduler_cls": "vllm_cl.qwen4.scheduler.Qwen4Scheduler",
-                "long_prefill_token_threshold": 512,
+                "scheduler_cls": "replay_scheduler.ReplayScheduler"
+                if replay_schedule
+                else "vllm_cl.qwen4.scheduler.Qwen4Scheduler",
+                "long_prefill_token_threshold": args.budget - args.max_seqs
+                if replay_schedule
+                else 512,
             }
-            if os.getenv("Q_FIXED") == "1"
+            if os.getenv("Q_FIXED") == "1" or replay_schedule
             else {}
         ),
         block_size=256,
@@ -96,6 +110,8 @@ def main():
         "mamba_mode": str(cfg.cache_config.mamba_cache_mode),
         "mamba_ssm_dtype": str(cfg.cache_config.mamba_ssm_cache_dtype),
         "max_num_batched_tokens": cfg.scheduler_config.max_num_batched_tokens,
+        "long_prefill_token_threshold": cfg.scheduler_config.long_prefill_token_threshold,
+        "scheduler_cls": str(cfg.scheduler_config.scheduler_cls),
     }
     (args.run / "effective.json").write_text(json.dumps(effective, indent=2))
     print("Qwen4 ready", time.monotonic() - start, effective, flush=True)

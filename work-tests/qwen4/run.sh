@@ -11,6 +11,7 @@ if [[ -n ${Q_WHEEL:-} ]]; then
 fi
 run="$Q/runs/${1:?unique run name}"
 shift
+if [[ ${Q_REPLAY_SCHEDULER:-0} == 1 ]]; then export PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 if [[ ${Q_TRACE:-0} == 1 ]]; then export QWEN4_TRACE_DIR="$run/layers" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 mkdir "$run"
 if [[ ${Q_FORCED:-0} == 1 ]]; then
@@ -59,6 +60,19 @@ if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/diagnostics.patch"
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
   printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+fi
+if [[ ${Q_MTP_STEP:-0} == 1 ]]; then
+  [[ -z ${Q_WHEEL:-} && -n ${Q_MTP:-} && -z ${Q_NATIVE_GDN:-} ]] || { echo 'Use a source MTP run for the sequential verifier'; exit 2; }
+  if [[ ! -d $run/instrumented ]]; then
+    mkdir "$run/instrumented"
+    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+    printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+  fi
+  cp "$WS/work-tests/qwen4/patches/mtp-step.patch" "$run/"
+  cp "$WS/work-tests/qwen4/step_verifier.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/mtp-step.patch"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{model,ple,step_verifier}.py "$run/mtp-step.patch" > "$run/verifier.sha256"
 fi
 if [[ -n ${Q_NATIVE_GDN:-} ]]; then
   [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented ]] || { echo 'Use a fresh source run for native GDN'; exit 2; }

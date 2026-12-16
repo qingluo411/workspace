@@ -1,0 +1,29 @@
+--- a/vllm_cl/qwen4/model.py
++++ b/vllm_cl/qwen4/model.py
+@@ -21,6 +21,12 @@
+         qwen4_segments=None,
+         **kwargs,
+     ):
++        if self.model.depth and qwen4_segments:
++            from .step_verifier import verify
++
++            output = verify(self.model, input_ids, positions, qwen4_segments)
++            if output is not None:
++                return output
+         if (
+             os.getenv("QWEN4_ISOLATE_PREFILL") == "1"
+             and qwen4_segments
+--- a/vllm_cl/qwen4/ple.py
++++ b/vllm_cl/qwen4/ple.py
+@@ -120,7 +120,10 @@
+                 prev = data.new_zeros(9, data.shape[-1])
+             buf = torch.cat((prev, data))
+             if row.state.get("depth"):
+-                row.state["recent_ple"] = buf[-(9 + row.state["depth"]) :].clone()
++                tail = row.state.get("recent_ple", prev)
++                row.state["recent_ple"] = torch.cat((tail, data))[
++                    -(9 + row.state["depth"]) :
++                ].clone()
+             row.state["ple"] = buf[-9:].clone()
+             if row.plan is not None:
+                 size = row.plan[0]

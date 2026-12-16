@@ -257,6 +257,10 @@ def main():
             snapshot(root, proc.pid)
             if not os.environ.get("Q_ONLY_BENCH"):
                 exercise()
+            if os.environ.get("Q_PROTOCOL") == "1":
+                from http_protocol import run as protocol
+
+                protocol(root, url, model)
             if os.environ.get("Q_BENCH"):
                 from benchmark import run
 
