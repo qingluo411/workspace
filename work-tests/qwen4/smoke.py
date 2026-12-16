@@ -45,7 +45,7 @@ def main():
         if os.getenv("Q_FORCED_DIR")
         else None,
         enable_prompt_embeds=bool(os.getenv("Q_MEDIA")),
-        disable_log_stats=not bool(os.getenv("Q_DRAFT")),
+        disable_log_stats=not bool(os.getenv("Q_DRAFT") or os.getenv("Q_PREEMPT")),
         tensor_parallel_size=len(
             os.environ.get("DLC_VISIBLE_DEVICES", "0,1,2,3").split(",")
         ),
@@ -84,6 +84,14 @@ def main():
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )
+    if os.getenv("Q_PREEMPT"):
+        from preemption import run
+
+        return run(model, args)
+    if os.getenv("Q_ROLLBACK_DIR"):
+        from rollback_trace import run
+
+        return run(model, args)
     if os.getenv("Q_STEP_TRACE"):
         from step_trace import run
 

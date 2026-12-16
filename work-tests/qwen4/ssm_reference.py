@@ -11,7 +11,7 @@ from official import load
 
 
 @torch.inference_mode()
-def run(root, source, round_state):
+def run(root, source, round_state, stable_ties=False):
     base = source.parent
     cuts = {}
     for index, end, length in re.findall(
@@ -21,6 +21,32 @@ def run(root, source, round_state):
         cuts.setdefault(int(index), []).append((int(end), int(length)))
     assert len(cuts) == 64
     model = load("/data/models/Qwen4-35B-A3B")
+    if stable_ties:
+
+        def prefer_low_index(module, args, result):
+            logits, scores, native_ids = result
+            prob = logits.float().softmax(-1)
+            ordered = prob.argsort(dim=-1, descending=True, stable=True)[
+                :, : module.top_k
+            ]
+            # Keep HF's exact order on rows whose expert set did not change.
+            changed = (ordered.sort(-1).values != native_ids.sort(-1).values).any(-1)
+            if not changed.any():
+                return result
+            selected = torch.where(changed[:, None], ordered, native_ids)
+            values = prob.gather(1, selected)
+            values /= values.sum(-1, keepdim=True)
+            return (
+                logits,
+                torch.where(changed[:, None], values.to(scores.dtype), scores),
+                selected,
+            )
+
+        for layer in model.model.layers:
+            layer.mlp.gate.register_forward_hook(prefer_low_index)
+        print(
+            "CPU ablation: prefer smaller expert ID at the top-8 boundary", flush=True
+        )
     errors = json.loads((source / "decode-diff.json").read_text())
     worst = {}
     for x in errors:
@@ -43,7 +69,7 @@ def run(root, source, round_state):
             and all(n == len(ids) for e, n in cuts[i])
             and sorted(set(stops)) == stops
         )
-        if not round_state and len(stops) == 1:
+        if not round_state and not stable_ties and len(stops) == 1:
             # Same call sequence, checkpoint and continuation as the original R1.
             import shutil
 
@@ -93,5 +119,6 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("source", type=Path)
     p.add_argument("--round-state", action="store_true")
+    p.add_argument("--stable-ties", action="store_true")
     args = p.parse_args()
-    run(args.root, args.source, args.round_state)
+    run(args.root, args.source, args.round_state, args.stable_ties)

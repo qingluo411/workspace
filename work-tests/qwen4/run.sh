@@ -17,6 +17,14 @@ if [[ ${Q_FORCED:-0} == 1 ]]; then
   export Q_FORCED_DIR="$run/scores" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
   mkdir "$Q_FORCED_DIR"
 fi
+if [[ ${Q_ROLLBACK_TRACE:-0} == 1 ]]; then
+  export Q_ROLLBACK_DIR="$run/rollback" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
+  mkdir "$Q_ROLLBACK_DIR"
+fi
+if [[ ${Q_MARGIN_TRACE:-0} == 1 ]]; then
+  export Q_TRACE_BINDING="${Q_TRACE_BINDING:-$Q/diagnostics/qwen4_diagnostic.so}"
+  sha256sum "$Q_TRACE_BINDING" > "$run/trace-binding.sha256"
+fi
 if [[ ${Q_TILES:-0} == 1 ]]; then export QWEN4_TILES="$run/tiles" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 if [[ ${Q_AUDIT:-0} == 1 ]]; then export QWEN4_AUDIT="$run/audit" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; mkdir "$QWEN4_AUDIT"; fi
 if [[ ${Q_LOGITS:-0} == 1 ]]; then export QWEN4_LOGITS_DIR="$run/logits"; mkdir "$QWEN4_LOGITS_DIR"; fi
@@ -38,7 +46,7 @@ if [[ -n ${Q_WHEEL:-} ]]; then
 else
   bash "$WS/work-tests/qwen4/snapshot.sh" "$run"
 fi
-if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0} != 00000 ]]; then
+if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q_MARGIN_TRACE:-0}${Q_ROUTE_REPLAY:-0}${Q_ROLLBACK_TRACE:-0} != 00000000 ]]; then
   # Private copy only. Never change the source or a verified wheel in place.
   [[ -z ${Q_WHEEL:-} ]] || { echo 'Use source mode for diagnostic overlays'; exit 2; }
   mkdir "$run/instrumented"
@@ -47,6 +55,11 @@ if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0} !=
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/diagnostics.patch"
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
   printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+fi
+if [[ ${Q_HBM:-0} == 1 ]]; then
+  # This shell execs the service or timeout process, preserving PID and start time.
+  "$WS/.venv/bin/python" -B "$WS/work-tests/qwen4/memory_samples.py" "$run" "$$" \
+    --interval 0.5 >"$run/hbm.log" 2>&1 &
 fi
 if [[ -n ${Q_CONTROL:-} ]]; then
   exec timeout -k 45 "${Q_TIMEOUT:-900}" "$WS/.venv/bin/python" -Bu \

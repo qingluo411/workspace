@@ -1,9 +1,23 @@
 --- a/vllm_cl/qwen4/text.py
 +++ b/vllm_cl/qwen4/text.py
-@@ -309,6 +309,24 @@
+@@ -309,6 +309,38 @@
      if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
          raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
      model.model = Text(cfg, maybe_prefix(prefix, "model"))
++    if os.environ.get("Q_ROLLBACK_DIR"):
++        from pathlib import Path
++        from rollback_trace import install
++        install(model, Path(os.environ["Q_ROLLBACK_DIR"]))
++    if os.environ.get("Q_MARGIN_TRACE") and get_tensor_model_parallel_rank() == 0:
++        from pathlib import Path
++        from margin_trace import device
++        device(model.model, Path(os.environ["Q_FORCED_DIR"]).parent / "margin",
++               Path(os.environ["Q_TRACE_SOURCE"]))
++    if os.environ.get("Q_ROUTE_REPLAY"):
++        from pathlib import Path
++        from margin_trace import replay_routes
++        replay_routes(model.model, Path(os.environ["Q_REFERENCE_ROUTES"]))
++
 +    if os.environ.get("Q_STEP_TRACE") and get_tensor_model_parallel_rank() == 0:
 +        from pathlib import Path
 +

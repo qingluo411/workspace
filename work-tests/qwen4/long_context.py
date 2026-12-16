@@ -61,6 +61,8 @@ def run(model, args):
                 "label": label,
                 "input": len(ids),
                 "dt": time.monotonic() - start,
+                "start": start,
+                "end": time.monotonic(),
                 "output": list(t.token_ids),
                 "text": t.text,
                 "key": item["key"],
