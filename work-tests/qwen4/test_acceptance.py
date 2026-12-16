@@ -34,3 +34,25 @@ def test_unchanged_thresholds():
     assert (value["all"]["high_margin"], value["long"]["high_margin"]) == (1, 0)
     with pytest.raises(ValueError):
         assess(sample(mae=math.nan))
+
+
+def test_fixed_batch_and_shape_differences():
+    from batch_stability import evaluate
+
+    single = {"ids": [1, 2], "stop": "length"}
+    changed = {"ids": [1, 5], "stop": "length"}
+    rows = [["single", ["a"], [single]]]
+    for i in range(3):
+        for name, width in enumerate([4, 4, 4, 4, 2]):
+            batch = [single] * width
+            if name == 0 or (name == 1 and i == 1):
+                batch[1] = changed
+            rows.append([str(name), ["a"] * width, batch])
+    result = evaluate(rows)
+    assert result["counts"] == {
+        "single": 54,
+        "repeat": 36,
+        "single_wrong": 4,
+        "repeat_wrong": 1,
+    }
+    assert all(d["step"] == 1 for d in result["differences"])

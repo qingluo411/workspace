@@ -120,6 +120,10 @@ def main():
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )
+    if os.getenv("Q_STABILITY"):
+        from batch_stability import run
+
+        return run(model, args)
     if os.getenv("Q_PREEMPT"):
         from preemption import run
 

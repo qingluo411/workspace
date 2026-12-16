@@ -1,0 +1,46 @@
+--- a/vllm_cl/qwen4/model.py
++++ b/vllm_cl/qwen4/model.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Qwen4 MoE inference on DLC through the V1 runner."""
+ 
+-import os
++import torch
+ 
+ from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLMBase
+ 
+@@ -10,7 +10,20 @@
+     def __init__(self, *, vllm_config, prefix=""):
+         from .text import initialize
+ 
++        if (not vllm_config.model_config.enforce_eager
++                or vllm_config.scheduler_config.async_scheduling
++                or vllm_config.speculative_config
++                or vllm_config.cache_config.enable_prefix_caching
++                or vllm_config.model_config.enable_prompt_embeds):
++            raise ValueError("Strict replay requires synchronous eager text")
+         initialize(self, vllm_config, prefix)
++
++    def compute_logits(self, hidden_states):
++        if hidden_states.shape[0] <= 1:
++            return super().compute_logits(hidden_states)
++        compute = super().compute_logits
++        scores = [compute(row.clone()) for row in hidden_states.split(1)]
++        return None if scores[0] is None else torch.cat(scores)
+ 
+     def forward(
+         self,
+@@ -21,12 +34,7 @@
+         qwen4_segments=None,
+         **kwargs,
+     ):
+-        if (
+-            os.getenv("QWEN4_ISOLATE_PREFILL") == "1"
+-            and qwen4_segments
+-            and len(qwen4_segments) > 1
+-            and any(r[2] - r[1] > 1 for r in qwen4_segments)
+-        ):
++        if qwen4_segments and len(qwen4_segments) > 1:
+             from .batch import single_request
+ 
+             return single_request(self.model, input_ids, positions, qwen4_segments)
