@@ -117,13 +117,19 @@ def test_mixed_attention_metadata(monkeypatch):
             assert torch.equal(groups[: len(expected[i])], expected[i])
         return torch.arange(2051, dtype=torch.int32).repeat(4, 1).flip(-1)
 
-    def packed(q, cache, table, ids, n):
-        assert n == 4096
-        calls.append((int(table.gt(0).sum()), int(ids.ge(0).sum()), int(ids[0, 0])))
+    def packed(q, cache, table, ids):
+        assert table.shape == (8192,)
+        calls.append(
+            (
+                int(b.live_pages[len(calls) - 1].sum()),
+                int(ids.ge(0).sum()),
+                int(ids[0, 0]),
+            )
+        )
         return q
 
     monkeypatch.setattr(torch, "dlc_vllm_kpool_select_topk", select, raising=False)
-    monkeypatch.setattr(sparse_replay, "packed_gqa", packed)
+    monkeypatch.setattr(sparse_replay, "replay_gqa", packed)
     block = SimpleNamespace(
         idx=3,
         num_heads=4,
@@ -136,3 +142,34 @@ def test_mixed_attention_metadata(monkeypatch):
     ]
     assert torch.equal(b.attend(block, meta, layer, kv, q, k, v, iq, ik, cs), q)
     assert calls == ["update", (9, 2051, 2050), (1, 5, 0), (16, 2051, 2050), (0, 0, -1)]
+
+
+def test_interleaved_paged_lookup(monkeypatch):
+    ends = torch.tensor([2052, 4096, 0], dtype=torch.int32)
+    table = torch.stack(
+        (torch.arange(16, 0, -1), torch.arange(1, 17), torch.zeros(16))
+    ).int()
+    table[0, 9:] = -111
+    offsets = sparse_replay.page_offsets(table, ends, 17)
+    cache = torch.arange(17 * 512 * 256).view(17, 2, 1, 256, 256).bfloat16()
+    ids = torch.arange(2051, dtype=torch.int32)[None, :]
+    q = torch.zeros(1, 4, 256, dtype=torch.bfloat16)
+
+    def custom(query, kv, idx, scale, dim):
+        assert torch.equal(idx[0, :2051], ids[0]) and (idx[0, 2051:] == -1).all()
+        assert kv.shape == (4096, 512)
+        for i in range(16):
+            expected = (
+                cache[16 - i if i < 9 else 16, :, 0].transpose(0, 1).reshape(256, 512)
+            )
+            assert torch.equal(kv[i * 256 : (i + 1) * 256], expected)
+        return query, None
+
+    monkeypatch.setattr(torch, "dlc_sparse_attention_kv_cache", custom, raising=False)
+    assert torch.equal(
+        sparse_replay.replay_gqa(q, cache.transpose(0, 1), offsets[0], ids), q
+    )
+    for invalid in (-1, 0, 17):
+        table[0, 8] = invalid
+        with pytest.raises(ValueError):
+            sparse_replay.page_offsets(table, ends, 17)

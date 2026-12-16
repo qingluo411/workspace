@@ -7,8 +7,8 @@ from importlib import import_module
 import requests
 
 
-def cases(tok):
-    tool = {
+def tool_schema():
+    return {
         "type": "function",
         "function": {
             "name": "lookup_code",
@@ -20,6 +20,10 @@ def cases(tok):
             },
         },
     }
+
+
+def cases(tok):
+    tool = tool_schema()
     for name, effort, history, question, cities in [
         (
             "plain",
@@ -85,6 +89,67 @@ def cases(tok):
             add_generation_prompt=True,
         )
         yield name, effort, ids, cities
+
+
+def multi_cases(tok):
+    def prior_pair(cities):
+        return [
+            {
+                "role": "user",
+                "content": "Look up the codes for "
+                + " and ".join(cities)
+                + " in parallel. Make both calls now.",
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"call_{i}",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_code",
+                            "arguments": json.dumps({"city": city}),
+                        },
+                    }
+                    for i, city in enumerate(cities)
+                ],
+            },
+        ]
+
+    def mock(i, city):
+        return {
+            "role": "tool",
+            "tool_call_id": f"call_{i}",
+            "content": json.dumps({"city": city, "code": f"sample-{i}"}),
+        }
+
+    prompt = prior_pair(["Paris", "Rome"])[0]
+    follow = prior_pair(["Paris"])
+    follow[0]["content"] = (
+        "Call lookup_code once for Paris and then once for Rome. When Paris returns, make the Rome call."
+    )
+    follow.append(mock(0, "Paris"))
+    sample = prior_pair(["Dublin", "Vienna"]) + [
+        mock(1, "Vienna"),
+        mock(0, "Dublin"),
+        {"role": "assistant", "content": "Dublin: sample-0. Vienna: sample-1."},
+    ]
+    for name, messages, answer in [
+        ("sequential", follow, ["Rome"]),
+        ("parallel", [prompt], ["Paris", "Rome"]),
+        ("parallel-history", sample + [prompt], ["Paris", "Rome"]),
+    ]:
+        ids = tok.apply_chat_template(
+            conversation=messages,
+            tools=[tool_schema()],
+            reasoning_effort="off",
+            preserve_thinking=False,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=True,
+        )
+        yield name, "off", ids, answer
 
 
 def collect(url, model, ids, stream):
@@ -161,7 +226,11 @@ def run(root, url, model):
         os.environ["Q_MODEL"], trust_remote_code=True, local_files_only=True
     )
     results = []
-    for name, effort, ids, cities in cases(tok):
+    tests = list(
+        multi_cases(tok) if os.getenv("Q_TOOL_WORKFLOW") == "1" else cases(tok)
+    )
+    assert len(tests) == (3 if os.getenv("Q_TOOL_WORKFLOW") == "1" else 6)
+    for name, effort, ids, cities in tests:
         events, finish = collect(url, model, ids, True)
         plain, other = collect(url, model, ids, False)
         output = [t for event in events for t in event]
@@ -196,6 +265,6 @@ def run(root, url, model):
             record.get("error"),
             flush=True,
         )
-    assert len(results) == 6 and all(
+    assert len(results) == len(tests) and all(
         r["same"] and r["finish"] == "stop" and r["semantic"] for r in results
     )

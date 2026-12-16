@@ -74,6 +74,15 @@ if [[ ${Q_MTP_STEP:-0} == 1 ]]; then
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/mtp-step.patch"
   sha256sum "$run/instrumented/vllm_cl/qwen4/"{model,ple,step_verifier}.py "$run/mtp-step.patch" > "$run/verifier.sha256"
 fi
+if [[ ${Q_AUDIT_STEP:-0} == 1 ]]; then
+  [[ ${Q_MTP_STEP:-0} == 1 ]] || { echo 'Verifier audit requires Q_MTP_STEP=1'; exit 2; }
+  export Q_STEP_AUDIT="$run/audit-step"
+  mkdir "$Q_STEP_AUDIT"
+  cp "$WS/work-tests/qwen4/patches/step-audit.patch" "$run/"
+  cp "$WS/work-tests/qwen4/step_audit.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/step-audit.patch"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{step_verifier,step_audit}.py "$run/step-audit.patch" > "$run/step-audit.sha256"
+fi
 if [[ -n ${Q_NATIVE_GDN:-} ]]; then
   [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented ]] || { echo 'Use a fresh source run for native GDN'; exit 2; }
   export Q_NATIVE_GDN=$(realpath "$Q_NATIVE_GDN")

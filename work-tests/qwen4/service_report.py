@@ -23,7 +23,10 @@ def report(root, require_formal=False):
                 )
     round_rows = []
     groups = defaultdict(list)
-    for line in (root / "sse.jsonl").read_text().splitlines():
+    raw = root / "sse.jsonl"
+    if not raw.exists() and (require_formal or not (root / "api.jsonl").is_file()):
+        raise FileNotFoundError(raw)
+    for line in raw.read_text().splitlines() if raw.is_file() else []:
         row = json.loads(line)
         groups[(row["n"], row["parallel"])].append(row)
     cards = len((root / "devices").read_text().strip().split(","))

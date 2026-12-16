@@ -20,7 +20,7 @@
          self.index.copy_((safe // 2).int())
          self.owned.copy_(owned[:, None].bfloat16())
          self.odd.copy_((safe % 2).bool()[:, None])
-+        self.sparse.prepare(rows, states)
++        self.sparse.prepare(rows, states, model)
          return states
  
      def embedding(self, p):

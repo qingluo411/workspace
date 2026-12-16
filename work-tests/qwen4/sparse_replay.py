@@ -2,7 +2,38 @@
 """Fixed-address Qwen4 sparse decode state for a synchronous 4K graph."""
 
 import torch
-from vllm_cl.qwen4.sparse import packed_gqa, rotate
+from torch.nn import functional as F
+from vllm_cl.qwen4.sparse import rotate
+
+
+def page_offsets(table, ends, blocks):
+    # Page 0 is reserved. Never dereference missing blocks in a real sequence.
+    if table.ndim != 2 or table.size(0) < len(ends) or table.size(1) < 16 or blocks < 2:
+        raise ValueError("incomplete 4K graph page table")
+    pages = table[: len(ends), :16].cpu().int()
+    used = torch.arange(16, device="cpu")[None, :] * 256 < ends[:, None]
+    if torch.any(used & ((pages <= 0) | (pages >= blocks))):
+        raise ValueError("missing or out-of-range live Qwen4 block")
+    # Unused lanes read a valid in-request page. Dummy rows will have no live IDs.
+    safe = torch.where(used, pages, torch.where(ends[:, None] > 0, pages[:, :1], 1))
+    return (
+        safe[:, :, None] * 512 + torch.arange(512, device="cpu", dtype=torch.int32)
+    ).flatten(1)
+
+
+def replay_gqa(q, cache, offsets, ids):
+    # The physical layout is [block, K/V, 1, 256, 256]. No device-to-host
+    # fallback or boolean index_select is allowed in a captured graph.
+    pages = cache.transpose(0, 1)
+    if not pages.is_contiguous() or pages.shape[1:] != (2, 1, 256, 256):
+        raise ValueError("sparse replay requires interleaved K/V blocks")
+    data = F.embedding(offsets, pages.view(-1, 256))
+    kv = data.view(16, 2, 256, 256).transpose(1, 2).reshape(-1, 512)
+    query = torch.cat((q, torch.zeros_like(q)), dim=-1)
+    idx = ids.new_full((1, 2176), -1)
+    idx[:, :2051].copy_(ids)
+    out, _ = torch.dlc_sparse_attention_kv_cache(query, kv, idx, 1 / 16, 512)
+    return out[..., 256:].contiguous()
 
 
 class SparseReplay:
@@ -10,6 +41,10 @@ class SparseReplay:
         self.n = n
         self.device = device
         self.layers = tuple(layer_ids)
+        self.offsets = {
+            i: torch.full((n, 8192), 512, device=device, dtype=torch.int32)
+            for i in self.layers
+        }
         self.keys = {}
         self.pending = {}
         self.cs = {}
@@ -32,7 +67,7 @@ class SparseReplay:
         self.dense = torch.full((n, 2051), -1, dtype=torch.int32, device=device)
         self.sparse = torch.zeros(n, 1, dtype=torch.bool, device=device)
 
-    def prepare(self, rows, states):
+    def prepare(self, rows, states, model=None):
         if not 1 <= len(rows) <= self.n or len(rows) != len(states):
             raise ValueError("invalid live rows")
         ends = torch.zeros(self.n, dtype=torch.int32, device="cpu")
@@ -56,6 +91,20 @@ class SparseReplay:
                         raise ValueError("incomplete graph group history")
                     self.pending[layer][i].copy_(entry["raw"])
                     self.cs[layer][i].copy_(entry["cs"][0])
+        if model is not None:
+            from vllm.model_executor.layers.attention.attention import (
+                get_attention_context,
+            )
+
+            seen = {}
+            for i in self.layers:
+                meta, _, cache, _ = get_attention_context(
+                    model.layers[i].self_attn.attn.layer_name
+                )
+                key = (meta.block_table.data_ptr(), cache.size(1))
+                if key not in seen:
+                    seen[key] = page_offsets(meta.block_table, ends, cache.size(1))
+                self.offsets[i].copy_(seen[key])
         lengths = ends[:, None]
         is_sparse = lengths >= 2052
         slots = torch.arange(1024, device="cpu")[None, :]
@@ -105,14 +154,12 @@ class SparseReplay:
             1.0,
         )
         ids = torch.where(self.sparse, selected, self.dense)
-        table = torch.where(self.live_pages, meta.block_table[: self.n, :16], 0)
         output = [
-            packed_gqa(
+            replay_gqa(
                 q[i : i + 1].view(1, block.num_heads, 256),
                 cache,
-                table[i],
+                self.offsets[block.idx][i],
                 ids[i : i + 1],
-                4096,
             )
             for i in range(self.n)
         ]
