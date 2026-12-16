@@ -1,9 +1,13 @@
 --- a/vllm_cl/qwen4/text.py
 +++ b/vllm_cl/qwen4/text.py
-@@ -309,6 +309,38 @@
+@@ -315,6 +315,42 @@
      if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
          raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
      model.model = Text(cfg, maybe_prefix(prefix, "model"))
++    if os.environ.get("Q_MOE_DIR"):
++        from pathlib import Path
++        from moe_trace import install
++        install(model.model, Path(os.environ["Q_MOE_DIR"]))
 +    if os.environ.get("Q_ROLLBACK_DIR"):
 +        from pathlib import Path
 +        from rollback_trace import install

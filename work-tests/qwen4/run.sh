@@ -17,6 +17,10 @@ if [[ ${Q_FORCED:-0} == 1 ]]; then
   export Q_FORCED_DIR="$run/scores" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
   mkdir "$Q_FORCED_DIR"
 fi
+if [[ ${Q_MOE_TRACE:-0} == 1 ]]; then
+  export Q_MOE_DIR="$run/moe" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
+  mkdir "$Q_MOE_DIR"
+fi
 if [[ ${Q_ROLLBACK_TRACE:-0} == 1 ]]; then
   export Q_ROLLBACK_DIR="$run/rollback" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
   mkdir "$Q_ROLLBACK_DIR"
@@ -46,7 +50,7 @@ if [[ -n ${Q_WHEEL:-} ]]; then
 else
   bash "$WS/work-tests/qwen4/snapshot.sh" "$run"
 fi
-if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q_MARGIN_TRACE:-0}${Q_ROUTE_REPLAY:-0}${Q_ROLLBACK_TRACE:-0} != 00000000 ]]; then
+if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q_MARGIN_TRACE:-0}${Q_ROUTE_REPLAY:-0}${Q_ROLLBACK_TRACE:-0}${Q_MOE_TRACE:-0} != 000000000 ]]; then
   # Private copy only. Never change the source or a verified wheel in place.
   [[ -z ${Q_WHEEL:-} ]] || { echo 'Use source mode for diagnostic overlays'; exit 2; }
   mkdir "$run/instrumented"

@@ -63,15 +63,19 @@ def main():
         block_size=256,
         enable_prefix_caching=args.prefix,
         **({"mamba_cache_mode": "align"} if args.prefix else {}),
-        enforce_eager=not bool(os.getenv("Q_GRAPH")),
+        enforce_eager=not bool(os.getenv("Q_GRAPH") or os.getenv("Q_NO_CAPTURE")),
         **(
             {
                 "compilation_config": {
                     "cudagraph_mode": "FULL_DECODE_ONLY",
+                    # Match the eager shared-expert SiLU rounding in graph mode.
+                    "custom_ops": json.loads(os.getenv("Q_CUSTOM_OPS", '["all"]')),
                     "cudagraph_capture_sizes": [1, 2, 3, 4],
                 }
             }
             if os.getenv("Q_GRAPH")
+            else {"compilation_config": {"mode": 0, "cudagraph_mode": "NONE"}}
+            if os.getenv("Q_NO_CAPTURE")
             else {}
         ),
         trust_remote_code=True,
@@ -80,7 +84,23 @@ def main():
         gpu_memory_utilization=0.8,
         kernel_config={"enable_jit_warmup": False},
     )
-    print("Qwen4 ready", time.monotonic() - start, flush=True)
+    cfg = model.llm_engine.vllm_config
+    effective = {
+        "async_requested": os.getenv("Q_ASYNC") == "1",
+        "async_effective": bool(cfg.scheduler_config.async_scheduling),
+        "enforce_eager": cfg.model_config.enforce_eager,
+        "cudagraph_mode": str(cfg.compilation_config.cudagraph_mode),
+        "compilation_mode": str(cfg.compilation_config.mode),
+        "custom_ops": list(cfg.compilation_config.custom_ops),
+        "prefix": cfg.cache_config.enable_prefix_caching,
+        "mamba_mode": str(cfg.cache_config.mamba_cache_mode),
+        "mamba_ssm_dtype": str(cfg.cache_config.mamba_ssm_cache_dtype),
+        "max_num_batched_tokens": cfg.scheduler_config.max_num_batched_tokens,
+    }
+    (args.run / "effective.json").write_text(json.dumps(effective, indent=2))
+    print("Qwen4 ready", time.monotonic() - start, effective, flush=True)
+    if effective["async_requested"] != effective["async_effective"]:
+        raise RuntimeError("Qwen4 scheduling changed after platform validation")
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )

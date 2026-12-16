@@ -220,6 +220,20 @@ def main():
         "--kernel-config",
         '{"enable_jit_warmup":false}',
     ]
+    if os.environ.get("Q_GRAPH") == "1":
+        args.remove("--enforce-eager")
+        args.extend(
+            [
+                "--compilation-config",
+                json.dumps(
+                    {
+                        "cudagraph_mode": "FULL_DECODE_ONLY",
+                        "cudagraph_capture_sizes": [1, 2, 3, 4],
+                        "custom_ops": ["all"],
+                    }
+                ),
+            ]
+        )
     (root / "command.json").write_text(json.dumps(args))
     with (root / "server.log").open("w") as f:
         proc = subprocess.Popen(

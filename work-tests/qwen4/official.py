@@ -39,10 +39,22 @@ def load(model):
 
 
 @torch.inference_mode()
-def evaluate(network, ids, steps, output):
+def evaluate(network, ids, steps, output, budget=None):
     start = time.monotonic()
     x = torch.tensor([ids])
     cache = None
+    if budget is not None:
+        if budget <= 0:
+            raise ValueError("the HF prefill budget must be positive")
+        offset = 0
+        while x.shape[1] - offset > budget:
+            part = x[:, offset : offset + budget]
+            cache = network(
+                input_ids=part, cache=cache, use_cache=True, logits_to_keep=1
+            ).cache
+            offset += budget
+            print("prefill", offset, len(ids), flush=True)
+        x = x[:, offset:]
     records, values = [], []
     for i in range(steps):
         result = network(input_ids=x, cache=cache, use_cache=True, logits_to_keep=1)
@@ -65,6 +77,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--model", default="/data/models/Qwen4-35B-A3B")
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--budget", type=int)
     parser.add_argument(
         "--ids", type=json.loads, default=[16, 11, 220, 17, 11, 220, 18, 11]
     )
@@ -78,6 +91,6 @@ if __name__ == "__main__":
             if out.with_suffix(".pt").exists():
                 raise FileExistsError(out)
             print("case", row["id"], len(row["ids"]), flush=True)
-            evaluate(network, row["ids"], args.steps, out)
+            evaluate(network, row["ids"], args.steps, out, args.budget)
     else:
-        evaluate(network, args.ids, args.steps, args.output)
+        evaluate(network, args.ids, args.steps, args.output, args.budget)
