@@ -51,11 +51,11 @@ def evaluate(network, ids, steps, output):
         cache = result.cache
         scores, indices = logits.log_softmax(-1).topk(5)
         x = indices[:1].view(1, 1)
-        records.append(dict(top5=indices.tolist(), logp=scores.tolist()))
+        records.append({"top5": indices.tolist(), "logp": scores.tolist()})
         values.append(logits)
         print(i, x.item(), round(time.monotonic() - start, 3), flush=True)
     output.with_suffix(".json").write_text(
-        json.dumps(dict(input_ids=ids, tokens=records))
+        json.dumps({"input_ids": ids, "tokens": records})
     )
     torch.save(torch.stack(values), output.with_suffix(".pt"))
 

@@ -38,6 +38,24 @@ def exercise():
             print(json.dumps([kind, data], ensure_ascii=False), file=f)
         print("api", kind, repr(data)[:135], flush=True)
 
+    def capacity(label):
+        stats = requests.get(url + "/metrics", timeout=10)
+        stats.raise_for_status()
+        metrics = {
+            line.split("{", 1)[0]: float(line.split()[-1])
+            for line in stats.text.splitlines()
+            if line.startswith(
+                (
+                    "vllm:kv_cache_usage_perc{",
+                    "vllm:num_requests_running{",
+                    "vllm:num_requests_waiting{",
+                    "vllm:num_preemptions_total{",
+                )
+            )
+        }
+        save("capacity", [label, metrics])
+
+    capacity("start")
     for i, row in enumerate(rows):
         params = {
             "messages": row["messages"],
@@ -141,6 +159,7 @@ def exercise():
         for i in range(int(os.getenv("Q_API_BATCHES", "6"))):
             n = (1, 2, 4)[i % 3]
             save("mixed", list(pool.map(complete, range(i, i + n))))
+            capacity(i)
     save(
         "natural",
         post(
@@ -155,6 +174,8 @@ def exercise():
             },
         )["choices"][0],
     )
+    time.sleep(6)
+    capacity("drained")
     save("final", requests.get(url + "/health", timeout=10).status_code)
 
 
@@ -217,7 +238,15 @@ def main():
                 time.sleep(2)
             else:
                 raise TimeoutError("server health check expired")
-            exercise()
+            from runtime import snapshot
+
+            snapshot(root, proc.pid)
+            if not os.environ.get("Q_ONLY_BENCH"):
+                exercise()
+            if os.environ.get("Q_BENCH"):
+                from benchmark import run
+
+                run(root, url, model)
         finally:
             if proc.poll() is None:
                 proc.terminate()

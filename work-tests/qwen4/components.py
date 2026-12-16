@@ -60,7 +60,7 @@ def run(run):
                 ),
             )
         x = read(f"{i}_mlp_input")
-        logits, scores, experts = layer.mlp.gate(x)
+        logits, _scores, experts = layer.mlp.gate(x)
         check(f"{i}_mlp", layer.mlp(x))
         if (root / f"{i}_router.pt").exists():
             device_router = read(f"{i}_router")[0]
@@ -88,15 +88,15 @@ def run(run):
             ).solution.squeeze(-1)
             print("fit routed, shared", ratio.tolist(), flush=True)
             torch.save(
-                dict(
-                    x=flat,
-                    actual=actual,
-                    shared=shared,
-                    routed=routed,
-                    router=logits,
-                    choices=choices,
-                    probs=probs,
-                ),
+                {
+                    "x": flat,
+                    "actual": actual,
+                    "shared": shared,
+                    "routed": routed,
+                    "router": logits,
+                    "choices": choices,
+                    "probs": probs,
+                },
                 run / f"{i}_isolated.pt",
             )
         (run / "component-diff.json").write_text(json.dumps(rec, indent=2))

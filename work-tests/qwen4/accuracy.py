@@ -20,17 +20,17 @@ def summarize(run):
                 y = r["top5"][0]
                 top = sorted(map(int, p), key=lambda k: -p[str(k)])[:5]
                 rows.append(
-                    dict(
-                        name=name,
-                        t=t,
-                        long=len(ref["input_ids"]) >= 2052,
-                        match=y == top[0],
-                        delta=abs(p[str(y)] - r["logp"][0]),
-                        gap=r["logp"][0] - r["logp"][1],
-                        recall=len(set(top) & set(r["top5"])) / 5,
-                        ref=y,
-                        got=top[0],
-                    )
+                    {
+                        "name": name,
+                        "t": t,
+                        "long": len(ref["input_ids"]) >= 2052,
+                        "match": y == top[0],
+                        "delta": abs(p[str(y)] - r["logp"][0]),
+                        "gap": r["logp"][0] - r["logp"][1],
+                        "recall": len(set(top) & set(r["top5"])) / 5,
+                        "ref": y,
+                        "got": top[0],
+                    }
                 )
     for name, subset in [
         ("all", rows),

@@ -4,19 +4,22 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
 def inspect_dlc(out):
+    import torch
+    import transformers
     import vllm_cl
-    import torch, transformers, vllm
     from vllm.plugins import load_general_plugins
 
+    import vllm
+
     load_general_plugins()
+    from vllm.model_executor.models.registry import ModelRegistry
     from vllm.platforms import current_platform
     from vllm.transformers_utils.config import get_config
-    from vllm.model_executor.models.registry import ModelRegistry
     from vllm_cl.qwen4.config import Qwen4MoeConfig
 
     root = Path(os.environ["Q"])
@@ -74,20 +77,20 @@ def inspect_dlc(out):
         assert "indexer_budget" in str(e)
     else:
         raise AssertionError("bad indexer")
-    record = dict(
-        arch=arch,
-        model=cls.__module__,
-        platform=current_platform.device_type,
-        config=cfg.model_type,
-        attention=t.layer_types,
-        paths=list(map(str, paths)),
-        extension=str(ext),
-        sha=hashlib.sha256(ext.read_bytes()).hexdigest(),
-        torch=torch.version.git_version,
-        transformers=transformers.__version__,
-        vllm=vllm.__version__,
-        T0=len(data),
-    )
+    record = {
+        "arch": arch,
+        "model": cls.__module__,
+        "platform": current_platform.device_type,
+        "config": cfg.model_type,
+        "attention": t.layer_types,
+        "paths": list(map(str, paths)),
+        "extension": str(ext),
+        "sha": hashlib.sha256(ext.read_bytes()).hexdigest(),
+        "torch": torch.version.git_version,
+        "transformers": transformers.__version__,
+        "vllm": vllm.__version__,
+        "T0": len(data),
+    }
     out.write_text(json.dumps(record, indent=2))
 
 

@@ -1,12 +1,12 @@
 """Account for every raw tensor before loading the first TP rank."""
 
 import csv
-from collections import Counter
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from collections import Counter
+from pathlib import Path
 
 
 def placement(key, shape):
@@ -75,7 +75,7 @@ def inventory(model):
             rows[key] = (key, p.name, t["dtype"], t["shape"], group, target, spec)
     assert rows.keys() == index.keys()
     counts = Counter(r[4] for r in rows.values())
-    assert counts == dict(text=1102, vision=333, mtp=31), counts
+    assert counts == {"text": 1102, "vision": 333, "mtp": 31}, counts
     print(counts)
     return rows
 

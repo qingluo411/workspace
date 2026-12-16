@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import re
+import shutil
 from pathlib import Path
 
 import torch
@@ -9,10 +11,17 @@ from official import load
 
 
 @torch.inference_mode()
-def run(network, source, dest, budget):
+def run(network, source, dest, budget, scheduler=None):
+    positions = {}
+    if scheduler:
+        for req, end, length in re.findall(
+            r"Chunked prefill progress: request (\d+)-\w+: (\d+)/(\d+) tokens",
+            scheduler.read_text(),
+        ):
+            positions.setdefault(int(req), []).append((int(end), int(length)))
     refs = sorted(source.glob("?-??.json"))
     assert len(refs) == 64
-    for path in refs:
+    for index, path in enumerate(refs):
         if (dest / path.name).exists():
             continue
         ref = json.loads(path.read_text())
@@ -21,13 +30,30 @@ def run(network, source, dest, budget):
         x = torch.tensor([ids + targets[:-1]])
         cache = None
         outputs = []
-        for start in range(0, x.size(1), budget):
-            xx = x[:, start : start + budget]
+        cuts = list(range(budget, x.size(1), budget)) + [x.size(1)]
+        if scheduler:
+            if x.size(1) < budget:
+                assert index not in positions or len(positions[index]) == 1
+                for suffix in (".pt", ".json"):
+                    file = path.with_suffix(suffix).name
+                    shutil.copyfile(
+                        source.parent / "R1-calibration" / file, dest / file
+                    )
+                continue
+            log = positions[index]
+            assert all(size == x.size(1) + 1 for _, size in log)
+            cuts = [k for k, _ in log if k < x.size(1)] + [x.size(1)]
+            assert sorted(set(cuts)) == cuts
+            print("matching schedule", path.stem, cuts, flush=True)
+        start = 0
+        for end in cuts:
+            xx = x[:, start:end]
             n = min(xx.size(1), start + xx.size(1) - len(ids) + 1)
             y = network(
                 input_ids=xx, cache=cache, use_cache=True, logits_to_keep=max(1, n)
             )
             cache = y.cache
+            start = end
             if n > 0:
                 outputs.append(y.logits[0].float())
         logits = torch.cat(outputs)
@@ -52,13 +78,14 @@ def run(network, source, dest, budget):
     with (dest / "suite.jsonl").open("w") as stream:
         for i in range(0, len(refs), 4):
             rows = [json.loads((dest / p.name).read_text()) for p in refs[i : i + 4]]
-            print(json.dumps(dict(label=f"teacher-{i}", rows=rows)), file=stream)
+            print(json.dumps({"label": f"teacher-{i}", "rows": rows}), file=stream)
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("run", type=Path)
     p.add_argument("--budget", type=int, default=512)
+    p.add_argument("--scheduler", type=Path)
     args = p.parse_args()
     model = load("/data/models/Qwen4-35B-A3B")
-    run(model, args.run.parent / "R1-T2", args.run, args.budget)
+    run(model, args.run.parent / "R1-T2", args.run, args.budget, args.scheduler)

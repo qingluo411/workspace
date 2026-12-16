@@ -31,7 +31,21 @@ def main():
     model = LLM(
         model=os.environ["Q_MODEL"],
         dtype="bfloat16",
+        speculative_config=(
+            {
+                "method": "mtp",
+                "num_speculative_tokens": int(os.environ["Q_MTP"]),
+                "disable_padded_drafter_batch": True,
+            }
+            if os.getenv("Q_MTP")
+            else None
+        ),
         seed=123,
+        logits_processors=["forced_decode:Teacher"]
+        if os.getenv("Q_FORCED_DIR")
+        else None,
+        enable_prompt_embeds=bool(os.getenv("Q_MEDIA")),
+        disable_log_stats=not bool(os.getenv("Q_DRAFT")),
         tensor_parallel_size=len(
             os.environ.get("DLC_VISIBLE_DEVICES", "0,1,2,3").split(",")
         ),
@@ -49,10 +63,20 @@ def main():
         block_size=256,
         enable_prefix_caching=args.prefix,
         **({"mamba_cache_mode": "align"} if args.prefix else {}),
-        enforce_eager=True,
+        enforce_eager=not bool(os.getenv("Q_GRAPH")),
+        **(
+            {
+                "compilation_config": {
+                    "cudagraph_mode": "FULL_DECODE_ONLY",
+                    "cudagraph_capture_sizes": [1, 2, 3, 4],
+                }
+            }
+            if os.getenv("Q_GRAPH")
+            else {}
+        ),
         trust_remote_code=True,
         mamba_ssm_cache_dtype="bfloat16",
-        async_scheduling=False,
+        async_scheduling=os.getenv("Q_ASYNC") == "1",
         gpu_memory_utilization=0.8,
         kernel_config={"enable_jit_warmup": False},
     )
@@ -60,6 +84,26 @@ def main():
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )
+    if os.getenv("Q_STEP_TRACE"):
+        from step_trace import run
+
+        return run(model, args)
+    if os.getenv("Q_FORCED_DIR"):
+        from forced_decode import run
+
+        return run(model, args)
+    if os.getenv("Q_MEDIA"):
+        from media_replay import run
+
+        return run(model, args)
+    if os.getenv("Q_DRAFT"):
+        from draft import run
+
+        return run(model, args)
+    if os.environ.get("Q_QUALIFY") == "1":
+        from qualification import replay
+
+        return replay(model, args)
     if os.environ.get("Q_ISOLATION") == "1":
         from isolation import run
 

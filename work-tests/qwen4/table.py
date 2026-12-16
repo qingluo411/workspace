@@ -2,8 +2,9 @@
 
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
+
 import torch
 import torch.multiprocessing as mp
 from safetensors import safe_open
@@ -11,7 +12,7 @@ from safetensors import safe_open
 
 def check(rank, root):
     torch.dlc.set_device(rank)
-    from vllm_cl.qwen4.ple import PairedTable, SHARD_ROWS
+    from vllm_cl.qwen4.ple import SHARD_ROWS, PairedTable
 
     p = Path(os.environ["Q_MODEL"])
     names = json.loads((p / "model.safetensors.index.json").read_text())["weight_map"]
@@ -42,14 +43,14 @@ def check(rank, root):
     result = mod.local_rows(torch.tensor(ids)).cpu()
     expected = torch.stack(expect)
     wrong = (result != expected).any(1).nonzero().flatten().tolist()
-    report = dict(
-        rank=rank,
-        rows=len(ids),
-        wrong=wrong,
-        peak=torch.dlc.max_memory_allocated(),
-        allocated=torch.dlc.memory_allocated(),
-        stride=mod.packed.stride(),
-    )
+    report = {
+        "rank": rank,
+        "rows": len(ids),
+        "wrong": wrong,
+        "peak": torch.dlc.max_memory_allocated(),
+        "allocated": torch.dlc.memory_allocated(),
+        "stride": mod.packed.stride(),
+    }
     (root / f"{rank}.json").write_text(json.dumps(report))
     print(report, flush=True)
     assert not wrong, wrong[:5]

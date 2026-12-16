@@ -12,6 +12,18 @@ def run():
     dev = "dlc:0"
     bf = torch.bfloat16
     torch.dlc.set_device(0)
+    bad_cache = torch.full((3, 2, 1, 256, 256), float("nan"), dtype=bf)
+    bad_cache[2, :, 0, 7].fill_(2)
+    pages = torch.tensor([0, 2, 99, -1], dtype=torch.int32, device=dev)
+    ids = torch.tensor(
+        [[0, 263, -1, 512, 768, 9999], [-1, -1, 0, 512, 768, 9999]],
+        dtype=torch.int32,
+        device=dev,
+    )
+    q = torch.ones(2, 4, 256, dtype=bf, device=dev)
+    result = packed_gqa(q, bad_cache.to(dev).transpose(0, 1), pages, ids, 1024).cpu()
+    assert result[0].eq(2).all() and result[1].eq(0).all(), result
+    print("invalid page and empty row passed", flush=True)
     for heads in (4, 2):
         for length, n in [(2052, 1), (2055, 4), (4096, 16), (8192, 128), (32768, 16)]:
             blocks = (length + 255) // 256

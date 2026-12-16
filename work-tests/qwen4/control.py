@@ -1,14 +1,14 @@
 """Exercise the V1 scheduler and hybrid cache with a Qwen3.6 control."""
 
 import json
-import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 
 def main():
-    from vllm import LLM, SamplingParams
     from vllm.plugins import load_general_plugins
+
+    from vllm import LLM, SamplingParams
 
     load_general_plugins()
     output = Path(sys.argv[1])
@@ -36,11 +36,11 @@ def main():
     for prompts in [[prompt], [prompt, "1, 2, 3, 4, 5,"]]:
         runs.append(
             [
-                dict(
-                    ids=list(t.outputs[0].token_ids),
-                    text=t.outputs[0].text,
-                    cached=t.num_cached_tokens,
-                )
+                {
+                    "ids": list(t.outputs[0].token_ids),
+                    "text": t.outputs[0].text,
+                    "cached": t.num_cached_tokens,
+                }
                 for t in llm.generate(prompts, p)
             ]
         )

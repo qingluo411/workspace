@@ -30,7 +30,7 @@ def inputs(tok):
             .input_ids[0]
             .tolist()
         )
-        return dict(messages=msgs, effort=mode, ids=ids)
+        return {"messages": msgs, "effort": mode, "ids": ids}
 
     official = chat(
         "Write a Python function to merge two sorted linked lists. <think>", "high"
@@ -41,7 +41,7 @@ def inputs(tok):
         .split("should be printed:")[1]
         .split("```")[1]
     )
-    expected = list(map(int, re.findall(r"^\s*(\d+) ", doc, re.M)))
+    expected = list(map(int, re.findall(r"^\s*(\d+) ", doc, re.MULTILINE)))
     assert official["ids"] == expected and len(expected) == 36
     assert expected[-1] == 248068 and expected[27:30] == [361, 26003, 29]
     history = [
@@ -69,7 +69,7 @@ def inputs(tok):
     t1 = []
     for n in LENGTHS:
         row = [16 + (i * 7 + n) % 10 for i in range(n)]
-        t1 += [dict(n=n, batch=[row]), dict(n=n, batch=[[18, 19, 20], row, [17]])]
+        t1 += [{"n": n, "batch": [row]}, {"n": n, "batch": [[18, 19, 20], row, [17]]}]
     t2 = []
     for group in range(4):
         for i in range(16):
@@ -126,8 +126,10 @@ def inputs(tok):
             pad = n - 32 - len(record) - len(query)
             base = (prefix * (1 + pad // len(prefix)))[:pad]
             at = (pad * (index + 1)) // 5
-            t3.append(dict(n=n, key=key, ids=base[:at] + record + base[at:] + query))
-    return dict(T0=t0, T1=t1, T2=t2, T3=t3)
+            t3.append(
+                {"n": n, "key": key, "ids": base[:at] + record + base[at:] + query}
+            )
+    return {"T0": t0, "T1": t1, "T2": t2, "T3": t3}
 
 
 if __name__ == "__main__":
