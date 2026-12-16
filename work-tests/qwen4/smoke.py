@@ -1,0 +1,65 @@
+"""Qwen4 real-checkpoint V1 run. Call from the isolated child shell."""
+
+import argparse
+import json
+from pathlib import Path
+import os
+import time
+
+
+def main():
+    from vllm import LLM, SamplingParams
+
+    p = argparse.ArgumentParser()
+    p.add_argument("run", type=Path)
+    p.add_argument("--steps", type=int, default=4)
+    p.add_argument("--budget", type=int, default=256)
+    p.add_argument("--length", type=int, default=2048)
+    p.add_argument("--max-seqs", type=int, default=4)
+    p.add_argument(
+        "--inputs", type=json.loads, default=[[16, 11, 220, 17, 11, 220, 18, 11]]
+    )
+    args = p.parse_args()
+    start = time.monotonic()
+    model = LLM(
+        model=os.environ["Q_MODEL"],
+        dtype="bfloat16",
+        seed=123,
+        tensor_parallel_size=4,
+        max_model_len=args.length,
+        max_num_batched_tokens=args.budget,
+        max_num_seqs=args.max_seqs,
+        block_size=256,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        trust_remote_code=True,
+        mamba_ssm_cache_dtype="bfloat16",
+        async_scheduling=False,
+        gpu_memory_utilization=0.8,
+        kernel_config={"enable_jit_warmup": False},
+    )
+    print("Qwen4 ready", time.monotonic() - start, flush=True)
+    p = SamplingParams(
+        temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
+    )
+    begin = time.monotonic()
+    outputs = model.generate([dict(prompt_token_ids=ids) for ids in args.inputs], p)
+    rows = []
+    for o in outputs:
+        t = o.outputs[0]
+        rows.append(
+            dict(
+                text=t.text,
+                ids=list(t.token_ids),
+                stop=t.finish_reason,
+                logp=[{k: v.logprob for k, v in d.items()} for d in t.logprobs],
+            )
+        )
+    print("Qwen4 result", time.monotonic() - begin, repr(rows)[:400], flush=True)
+    (args.run / "result.json").write_text(
+        json.dumps(rows, ensure_ascii=False, allow_nan=False)
+    )
+
+
+if __name__ == "__main__":
+    main()
