@@ -1,0 +1,40 @@
+--- a/vllm_cl/qwen4/text.py
++++ b/vllm_cl/qwen4/text.py
+@@ -34,6 +34,7 @@
+ from .ple import BUFFERS, PARTS, PLE
+ from .prefix import PrefixStore
+ from .qsa import QSA
++from .precision import PrecisionGDN, install
+ 
+ 
+ @dataclass
+@@ -117,7 +118,7 @@
+                 get_tensor_model_parallel_world_size(),
+             )
+         if not draft and c.layer_types[i] == "linear_attention":
+-            self.linear_attn = QwenGatedDeltaNetAttention(
++            self.linear_attn = PrecisionGDN(
+                 c,
+                 vllm_config=cfg,
+                 prefix=f"{prefix}.linear_attn",
+@@ -136,11 +137,7 @@
+             x = self.ple(x, batch)
+         y, residual = self.attn_hyper_connection.mix(x)
+         if hasattr(self, "linear_attn"):
+-            y = (
+-                gdn_single_rows(self.linear_attn, y, batch)
+-                if self.split_gdn
+-                else self.linear_attn(hidden_states=y)
+-            )
++            y = self.linear_attn(hidden_states=y, rows=batch)
+         else:
+             y = self.self_attn(positions, y, batch)
+         x = self.attn_hyper_connection.combine(y, residual)
+@@ -314,6 +311,7 @@
+         )
+     if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
+         raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
++    install(cfg)
+     model.model = Text(cfg, maybe_prefix(prefix, "model"))
+     model.lm_head = ParallelLMHead(
+         c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")

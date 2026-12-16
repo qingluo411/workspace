@@ -60,6 +60,22 @@ if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
   printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
 fi
+if [[ -n ${Q_NATIVE_GDN:-} ]]; then
+  [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented ]] || { echo 'Use a fresh source run for native GDN'; exit 2; }
+  export Q_NATIVE_GDN=$(realpath "$Q_NATIVE_GDN")
+  (cd "$Q_NATIVE_GDN" && sha256sum -c SHA256SUMS && grep -q '^PASS 3 ' sim.log)
+  export CUSTOM_KERNEL_PATH="$Q_NATIVE_GDN/build/dlc_src"
+  export LD_LIBRARY_PATH="$CUSTOM_KERNEL_PATH:$LD_LIBRARY_PATH"
+  mkdir "$run/instrumented"
+  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  cp "$Q_NATIVE_GDN/SHA256SUMS" "$run/native.sha256"
+  cp "$WS/work-tests/qwen4/patches/fp32-gdn.patch" "$run/"
+  cp "$WS/work-tests/qwen4/native/precision.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/fp32-gdn.patch"
+  export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+  printf 'PYTHONPATH=%s\nCUSTOM_KERNEL_PATH=%s\nLD_LIBRARY_PATH=%s\n' "$PYTHONPATH" "$CUSTOM_KERNEL_PATH" "$LD_LIBRARY_PATH" >> "$run/env"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,precision}.py "$run/fp32-gdn.patch" > "$run/overlay.sha256"
+fi
 if [[ ${Q_HBM:-0} == 1 ]]; then
   # This shell execs the service or timeout process, preserving PID and start time.
   "$WS/.venv/bin/python" -B "$WS/work-tests/qwen4/memory_samples.py" "$run" "$$" \

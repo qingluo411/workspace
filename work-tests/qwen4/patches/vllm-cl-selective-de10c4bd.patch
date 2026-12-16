@@ -1,0 +1,2746 @@
+diff --git a/setup.py b/setup.py
+index 7961e602..cbf4b66e 100644
+--- a/setup.py
++++ b/setup.py
+@@ -395,7 +395,8 @@ setup(
+         "Topic :: Scientific/Engineering :: Information Analysis",
+     ],
+     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
+-    package_data={"vllm_cl.kv_staging": ["config.json"]},
++    package_data={"vllm_cl": ["patch_import_manifest.yaml", "vllm_alignment.yaml"],
++                  "vllm_cl.kv_staging": ["config.json"]},
+     python_requires=">=3.10",
+     install_requires=get_requirements(),
+     ext_modules=ext_modules,
+diff --git a/tests/test_patch_eagle_graph.py b/tests/test_patch_eagle_graph.py
+index 87373c1c..562c1d36 100644
+--- a/tests/test_patch_eagle_graph.py
++++ b/tests/test_patch_eagle_graph.py
+@@ -192,12 +192,15 @@ def test_engine_initialization_warms_graphs_after_kv_cache(
+     )
+     executor = SimpleNamespace(
+         get_kv_cache_specs=lambda: [{}],
++        get_supported_kv_cache_layouts=lambda: [["LBHNC"]],
++        set_kv_cache_layout=lambda name: calls.append(("layout", name)),
+         initialize_from_config=lambda config: calls.append(("initialize", config)),
+         compile_or_warm_up_model=lambda: calls.append(("warmup", None)),
+     )
+     config = SimpleNamespace(
+         model_config=SimpleNamespace(max_model_len=65536),
+-        cache_config=SimpleNamespace(),
++        cache_config=SimpleNamespace(kv_cache_layout=None),
++        kv_transfer_config=None,
+         validate_block_size=lambda: None,
+     )
+     result = EngineCore._initialize_kv_caches(
+@@ -205,7 +208,59 @@ def test_engine_initialization_warms_graphs_after_kv_cache(
+     )
+ 
+     assert result is scheduler_config
+-    expected = [("initialize", configs)]
++    assert configs[0].kv_cache_layout == "LBHNC"
++    expected = [("layout", "LBHNC"), ("initialize", configs)]
+     if not elastic_scale_up:
+         expected.append(("warmup", None))
+     assert calls == expected
++
++
++@pytest.mark.parametrize("incompatible", [False, True])
++def test_hybrid_layout_is_resolved_before_profiling(monkeypatch, incompatible):
++    from vllm import envs
++    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
++
++    import vllm_cl.patch.patch_engine_core as engine_patch
++
++    monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
++    monkeypatch.setattr(envs, "VLLM_KV_CACHE_LAYOUT", "NHD" if incompatible else None)
++    specs = {
++        "attention": FullAttentionSpec(
++            block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
++        ),
++        "gdn": MambaSpec(block_size=256, shapes=((16, 4),), dtypes=(torch.float32,)),
++    }
++    workers = [KVCacheConfig(8, [], []) for _ in range(2)]
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(max_model_len=4096),
++        cache_config=SimpleNamespace(kv_cache_layout=None),
++        kv_transfer_config=None,
++        validate_block_size=lambda: None,
++    )
++    calls = []
++
++    def profile():
++        assert config.cache_config.kv_cache_layout == "LBHNC"
++        calls.append("profile")
++        return [1024, 1024]
++
++    executor = SimpleNamespace(
++        get_kv_cache_specs=lambda: [specs, specs],
++        get_supported_kv_cache_layouts=lambda: [["LBHNC"], ["LBHNC"]],
++        set_kv_cache_layout=calls.append,
++        determine_available_memory=profile,
++        initialize_from_config=lambda plans: calls.extend(
++            plan.kv_cache_layout for plan in plans
++        ),
++        compile_or_warm_up_model=lambda: calls.append("warmup"),
++    )
++    monkeypatch.setattr(engine_patch, "_get_kv_cache_configs", lambda *args: workers)
++    engine = SimpleNamespace(model_executor=executor)
++    if incompatible:
++        with pytest.raises(ValueError, match="VLLM_KV_CACHE_LAYOUT"):
++            engine_patch._patched_initialize_kv_caches(engine, config)
++        assert calls == []
++        return
++    result = engine_patch._patched_initialize_kv_caches(engine, config)
++    assert result.kv_cache_layout == "LBHNC"
++    assert calls == ["LBHNC", "profile", "LBHNC", "LBHNC", "warmup"]
+diff --git a/tests/test_qwen4.py b/tests/test_qwen4.py
+new file mode 100644
+index 00000000..322ab98a
+--- /dev/null
++++ b/tests/test_qwen4.py
+@@ -0,0 +1,308 @@
++# SPDX-License-Identifier: Apache-2.0
++"""CPU regressions for Qwen4 state boundaries; no checkpoint required."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from vllm_cl.qwen4.ple import ngram_ids
++from vllm_cl.qwen4.prefix import PrefixStore
++from vllm_cl.qwen4.sparse import append_groups, packed_gqa, paged_gqa, select
++
++
++def test_ple_eos_and_chunking():
++    eos = 248044
++    x = torch.tensor([0, 1, 2, eos, 7, 9, eos, 13, 20, 21, 3, 1])
++    factors = torch.tensor([859323, 1283349, 611141])
++    widths = torch.arange(1009, 1025)
++    offsets = torch.arange(16) * 1031
++
++    def compute(t):
++        return ngram_ids(t, factors, offsets, widths)
++
++    expected = []
++    for i, tok in enumerate(x.tolist()):
++        prev = int(x[i - 1]) if i else eos
++        older = int(x[i - 2]) if i > 1 and prev != eos else eos
++        a = tok * 859323 ^ prev * 1283349
++        b = a ^ older * 611141
++        expected.append(
++            [(a if h < 8 else b) % (1009 + h) + h * 1031 for h in range(16)]
++        )
++    assert torch.equal(compute(x), torch.tensor(expected))
++    for i in range(len(x)):
++        assert torch.equal(compute(x[max(i - 2, 0) :])[-(len(x) - i) :], compute(x)[i:])
++    with pytest.raises(ValueError):
++        compute(x.int())
++
++
++@pytest.mark.parametrize("split", [1, 2, 3, 4, 255, 256, 257, 511, 512])
++def test_partial_groups(split):
++    g = torch.Generator().manual_seed(17)
++    x = torch.randn(519, 128, generator=g)
++    cs = torch.randn(519, 64, generator=g)
++    state = {}
++    expected = append_groups(x, cs, {}, torch.nn.Identity(), 0)
++    append_groups(x[:split], cs[:split], state, torch.nn.Identity(), 0)
++    output = append_groups(x[split:], cs[split:], state, torch.nn.Identity(), split)
++    assert torch.equal(output, expected)
++    assert torch.equal(state["raw"], x[-3:])
++    assert torch.equal(state["cs"], cs[-3:])
++
++
++def test_prefix_independent_snapshots():
++    tokens = np.arange(40, dtype=np.int32)
++    pages = [91, 17]
++    plan = (16, pages, tokens)
++    store = PrefixStore([3, 7])
++    keys = torch.arange(8 * 128).reshape(8, 128)
++    row = SimpleNamespace(
++        start=0,
++        n=36,
++        plan=plan,
++        state={
++            3: {"keys": keys},
++            7: {"keys": keys + 1},
++            "history": {16: torch.zeros(9, 8), 32: torch.ones(9, 8)},
++        },
++    )
++    store.save(row)
++    keys.zero_()
++    state = store.restore(plan, 32, "cpu")
++    assert state["length"] == 32 and state[3]["keys"][-1, -1] == 1023
++    state["ple"].zero_()
++    state[3]["keys"].zero_()
++    again = store.restore(plan, 32, "cpu")
++    assert again["ple"].sum() == 72 and again[3]["keys"][-1, -1] == 1023
++    assert store.restore(plan, 16, "cpu")["ple"].sum() == 0
++    with pytest.raises(ValueError):
++        store.restore(plan, 17, "cpu")
++    tokens[-1] += 1
++    assert store.restore(plan, 32, "cpu")["length"] == 32
++    tokens[0] += 1
++    with pytest.raises(RuntimeError, match="stale"):
++        store.restore(plan, 32, "cpu")
++    with pytest.raises(ValueError, match="block"):
++        store.restore((16, [0], tokens), 16, "cpu")
++
++
++def test_selection_causal_omission_and_tail():
++    keys = torch.zeros(514, 128)
++    keys[:, 0] = torch.arange(514)
++    queries = torch.ones(5, 4, 128)
++    selected = select(queries, keys, 2056)
++    for i, row in enumerate(selected):
++        length = 2052 + i
++        idx = row[row >= 0].tolist()
++        assert len(idx) == 2048 + length % 4 and len(set(idx)) == len(idx)
++        assert sorted(idx) == list(range(length // 4 * 4 - 2048, length))
++    with pytest.raises(ValueError):
++        select(queries, keys, 2055)
++
++
++def test_packed_and_gather_ignore_invalid_pages(monkeypatch):
++    def attention(query, kv, idx, scale, width):
++        assert width == 512 and idx.shape == (2, 2176)
++        out = torch.full_like(query, torch.nan)
++        for i, row in enumerate(idx):
++            use = kv[row[row >= 0].long()]
++            if len(use):
++                w = (query[i].float() @ use.float().T * scale).softmax(-1)
++                out[i] = (w @ use.float()).to(query.dtype)
++        return out, None
++
++    monkeypatch.setattr(
++        torch, "dlc_sparse_attention_kv_cache", attention, raising=False
++    )
++    q = torch.ones(2, 4, 256, dtype=torch.bfloat16)
++    cache = torch.full((3, 2, 1, 256, 256), float("nan"), dtype=q.dtype).transpose(0, 1)
++    cache[:, 2, 0, 7] = 2
++    table = torch.tensor([0, 2, 99, -1], dtype=torch.int32)
++    selected = torch.tensor(
++        [[0, 263, -1, 512, 768, 9999], [-1, -1, 0, 512, 768, 9999]], dtype=torch.int32
++    )
++    expected = q.clone() * 2
++    expected[1].zero_()
++    assert torch.equal(paged_gqa(q, cache, table, selected), expected)
++    assert torch.equal(packed_gqa(q, cache, table, selected, 1024), expected)
++    assert torch.equal(
++        packed_gqa(q, cache, table, selected[:, :0], 1024), torch.zeros_like(q)
++    )
++    with pytest.raises(ValueError):
++        packed_gqa(q, cache, table[:1], selected, 1024)
++
++
++@pytest.mark.parametrize("depth", [1, 2, 3])
++@pytest.mark.parametrize("start", [0, 1, 2, 3, 4, 510, 511, 512, 2049, 2051, 2052])
++def test_partial_acceptance(depth, start):
++    from vllm_cl.qwen4.rollback import remember_group, rewind
++
++    norm = torch.nn.Identity()
++    length = start + depth + 1
++    generator = torch.Generator().manual_seed(872)
++    raw = torch.randn(length + 1, 128, generator=generator)
++    cs = torch.randn(length + 1, 64, generator=generator)
++    ple = torch.randn(length + 10, 128, generator=generator)
++    for accepted in range(depth + 1):
++        keep = start + 1 + accepted
++        layer = {}
++        for a, b in ((0, start), (start, length)):
++            if a == b:
++                continue
++            remember_group(layer, raw[a:b], cs[a:b], b, depth)
++            append_groups(raw[a:b], cs[a:b], layer, norm, a)
++        state = {
++            "length": length,
++            "ple": ple[length : length + 9],
++            "recent_ple": ple[length - depth : length + 9],
++            3: layer,
++        }
++        rewind(state, keep, depth)
++        assert state["length"] == keep and torch.equal(
++            state["ple"], ple[keep : keep + 9]
++        )
++        expected = {}
++        append_groups(raw[:keep], cs[:keep], expected, norm, 0)
++        for key in ("keys", "raw", "cs"):
++            if key in expected:
++                assert torch.equal(expected[key], layer[key])
++            else:
++                assert key not in layer
++        replacement = raw[-1:] * -1
++        for group in (layer, expected):
++            append_groups(replacement, cs[-1:], group, norm, keep)
++        for key in ("keys", "raw", "cs"):
++            if key in expected:
++                assert torch.equal(expected[key], layer[key])
++            else:
++                assert key not in layer
++        with pytest.raises(ValueError):
++            rewind(state, keep + 1, depth)
++
++
++def test_consecutive_reject_and_single_token_redraft():
++    from vllm_cl.qwen4.rollback import remember_group, rewind
++
++    seq = torch.randn(28, 128)
++    cs = torch.randn(28, 64)
++    state = {"length": 0, 3: {}}
++    for start, end in [
++        (0, 16),
++        (16, 17),
++        (17, 18),
++        (18, 19),
++        (16, 17),
++        (17, 18),
++        (18, 19),
++        (19, 20),
++        (18, 19),
++        (19, 20),
++        (20, 21),
++    ]:
++        rewind(state, start, 3)
++        remember_group(state[3], seq[start:end], cs[start:end], end, 3)
++        append_groups(
++            seq[start:end], cs[start:end], state[3], torch.nn.Identity(), start
++        )
++        state["length"] = end
++        ref = {}
++        append_groups(seq[:end], cs[:end], ref, torch.nn.Identity(), 0)
++        for key in ("keys", "raw", "cs"):
++            if key in ref:
++                assert torch.equal(state[3][key], ref[key])
++            else:
++                assert key not in state[3]
++
++
++@pytest.mark.parametrize("width", [1, 2, 4])
++def test_gdn_flat_state_indices_get_physical_rows(monkeypatch, width):
++    from vllm_cl.patch.patch_fused_recurrent import (
++        fused_sigmoid_gating_delta_rule_update_dlc as update,
++    )
++
++    original = torch.arange(3 * width, dtype=torch.int32)
++    expected = original.view(3, width)
++    seen = []
++
++    def kernel(*args):
++        seen.append(args[12])
++        return args[0], args[7]
++
++    monkeypatch.setattr(torch, "fused_sigmoid_gating_delta_rule_update", kernel)
++    x = torch.zeros(1)
++
++    def call(pages):
++        return update(
++            x,
++            x,
++            x,
++            x,
++            x,
++            x,
++            x,
++            initial_state=x,
++            cu_seqlens=torch.arange(4),
++            ssm_state_indices=pages,
++            num_accepted_tokens=torch.ones(3),
++        )
++
++    call(original)
++    call(expected)
++    assert torch.equal(seen[0], expected) and seen[1] is expected
++    with pytest.raises(ValueError, match="complete rows"):
++        call(original[:-1])
++
++
++@pytest.mark.parametrize("depth", [1, 2, 3])
++def test_verify_experts_does_not_read_rejected_rows(monkeypatch, depth):
++    import vllm.forward_context as context
++
++    from vllm_cl.qwen4.rollback import verified_experts
++
++    state = SimpleNamespace(moe_layer_index=7)
++    monkeypatch.setattr(context, "get_forward_context", lambda: state)
++    calls = []
++
++    def coupled(x):
++        assert state.moe_layer_index == 7
++        state.moe_layer_index += 1
++        calls.append(len(x))
++        return x + x.sum(dim=0, keepdim=True)
++
++    n = depth + 1
++    batch = [
++        SimpleNamespace(begin=0, end=n, n=n, start=511, state={"depth": depth}),
++        SimpleNamespace(begin=n, end=n + 5, n=5, start=0, state={"depth": depth}),
++    ]
++    x = torch.arange(2 * (n + 5)).reshape(-1, 2)
++    result = verified_experts(coupled, x, batch)
++    assert state.moe_layer_index == 8 and calls == [1] * n + [5]
++    assert torch.equal(result[:n], x[:n] * 2)
++    x[n - 1] = -99
++    state.moe_layer_index = 7
++    again = verified_experts(coupled, x, batch)
++    assert torch.equal(result[: n - 1], again[: n - 1])
++    assert torch.equal(result[n:], again[n:])
++
++
++@pytest.mark.parametrize(
++    "initial, expected",
++    [
++        (["all"], ["all"]),
++        (["none"], ["none", "+SiluAndMul"]),
++        (["none", "+rms_norm"], ["none", "+rms_norm", "+SiluAndMul"]),
++        (["none", "-SiluAndMul"], ["none", "-SiluAndMul"]),
++        (["none", "+SiluAndMul"], ["none", "+SiluAndMul"]),
++    ],
++)
++def test_shared_activation_dispatch(initial, expected):
++    from vllm_cl.qwen4.config import align_shared_activation
++
++    source_ops = list(initial)
++    compilation = SimpleNamespace(custom_ops=source_ops)
++    align_shared_activation(compilation)
++    align_shared_activation(compilation)
++    assert compilation.custom_ops == expected
++    assert source_ops == initial
+diff --git a/vllm_cl/__init__.py b/vllm_cl/__init__.py
+index 3864f73d..db3c5067 100644
+--- a/vllm_cl/__init__.py
++++ b/vllm_cl/__init__.py
+@@ -20,17 +20,8 @@ import glob
+ import contextlib
+ import torch
+ 
+-from vllm_cl.upstream_compat import install_early_upstream_compat
+-
+-install_early_upstream_compat()
+-
+-# vLLM's newer quantization metadata references the E8M0 float8 dtype.  Some
+-# DLC PyTorch builds (including 2.5) do not expose that dtype yet; use the
+-# closest supported storage dtype so the metadata and plugin can still load.
+-if not hasattr(torch, "float8_e8m0fnu"):
+-    torch.float8_e8m0fnu = torch.bfloat16
+-
+ 
++# The compatibility imports may resolve the platform in a spawned core.
+ def register():
+     return "vllm_cl.platform.DLCPlatform"
+ 
+@@ -45,6 +36,17 @@ def register_patches():
+     import vllm_cl.patch  # noqa: F401
+ 
+ 
++from vllm_cl.upstream_compat import install_early_upstream_compat
++
++install_early_upstream_compat()
++
++# vLLM's newer quantization metadata references the E8M0 float8 dtype.  Some
++# DLC PyTorch builds (including 2.5) do not expose that dtype yet; use the
++# closest supported storage dtype so the metadata and plugin can still load.
++if not hasattr(torch, "float8_e8m0fnu"):
++    torch.float8_e8m0fnu = torch.bfloat16
++
++
+ # Default to spawn for DLC unless the user explicitly overrides it.
+ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+ 
+@@ -199,17 +201,3 @@ if logging.getLogger("vllm").handlers:
+         for handler in vllm_logger.handlers:
+             vllm_cl_logger.addHandler(handler)
+         vllm_cl_logger.propagate = False
+-
+-
+-def register():
+-    return "vllm_cl.platform.DLCPlatform"
+-
+-
+-def register_patches():
+-    """Register DLC patches via vllm.general_plugins entry point.
+-
+-    This function is called by vllm's plugin system in every process
+-    (main process, engine core process, and worker processes) before
+-    EngineCore is initialized.
+-    """
+-    import vllm_cl.patch  # noqa: F401
+diff --git a/vllm_cl/compilation/dlc_graph.py b/vllm_cl/compilation/dlc_graph.py
+index 30928b80..a67108b3 100644
+--- a/vllm_cl/compilation/dlc_graph.py
++++ b/vllm_cl/compilation/dlc_graph.py
+@@ -119,6 +119,14 @@ class CUDAGraphWrapper:
+         return self.runnable
+ 
+     def __call__(self, *args, **kwargs):
++        hook = getattr(self.runnable, "dlc_decode_graph", None)
++        if hook is not None and self.support_capture and (
++            get_forward_context().cudagraph_runtime_mode == self.runtime_mode == CUDAGraphMode.FULL
++        ):
++            return hook(self._dispatch, args, kwargs)
++        return self._dispatch(*args, **kwargs)
++
++    def _dispatch(self, *args, **kwargs):
+         forward_context = get_forward_context()
+         batch_descriptor = forward_context.batch_descriptor
+         cudagraph_runtime_mode = forward_context.cudagraph_runtime_mode
+@@ -214,4 +222,7 @@ class CUDAGraphWrapper:
+                 f"during replay. Expected {entry.input_addresses}, "
+                 f"got {new_input_addresses}")
+         entry.cudagraph.replay(guarantee_no_rng=True)
++        observer = getattr(self.runnable, "dlc_graph_replayed", None)
++        if observer is not None:
++            observer()
+         return entry.output
+diff --git a/vllm_cl/patch/models/__init__.py b/vllm_cl/patch/models/__init__.py
+index 431279bb..1506d11c 100644
+--- a/vllm_cl/patch/models/__init__.py
++++ b/vllm_cl/patch/models/__init__.py
+@@ -8,3 +8,4 @@ import vllm_cl.patch.models.patch_glm4_moe
+ import vllm_cl.patch.models.patch_glm4_1v
+ import vllm_cl.patch.models.patch_qwen3_next
+ 
++import vllm_cl.patch.models.patch_qwen4  # noqa: F401
+diff --git a/vllm_cl/patch/models/patch_qwen4.py b/vllm_cl/patch/models/patch_qwen4.py
+new file mode 100644
+index 00000000..df9c9663
+--- /dev/null
++++ b/vllm_cl/patch/models/patch_qwen4.py
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: Apache-2.0
++from vllm.platforms import current_platform
++
++if current_platform.device_type == "dlc":
++    from vllm_cl.qwen4.config import install
++
++    install()
++    from vllm_cl.qwen4.chat import install_chat
++
++    install_chat()
++    from vllm_cl.qwen4.config import install_mtp
++
++    install_mtp()
+diff --git a/vllm_cl/patch/patch_engine_core.py b/vllm_cl/patch/patch_engine_core.py
+index 8185743d..3bab1cac 100644
+--- a/vllm_cl/patch/patch_engine_core.py
++++ b/vllm_cl/patch/patch_engine_core.py
+@@ -4,6 +4,7 @@ import time
+ 
+ from vllm.config import VllmConfig, ParallelConfig
+ from vllm.logger import logger
++from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+ from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ 
+@@ -20,6 +21,14 @@ def _patched_initialize_kv_caches(
+     # Get all kv cache needed by the model
+     kv_cache_specs = self.model_executor.get_kv_cache_specs()
+ 
++    # A hybrid model may need a scratch cache while profiling (vllm-cl #306).
++    layout = resolve_kv_cache_layout(
++        vllm_config,
++        self.model_executor.get_supported_kv_cache_layouts(),
++        [spec for specs in kv_cache_specs for spec in specs.values()],
++    )
++    self.model_executor.set_kv_cache_layout(layout.name)
++
+     has_kv_cache = any(kv_cache_spec for kv_cache_spec in kv_cache_specs)
+     if has_kv_cache:
+         if os.environ.get("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH") == "1":
+@@ -50,6 +59,9 @@ def _patched_initialize_kv_caches(
+         vllm_config, kv_cache_specs, available_gpu_memory
+     )
+ 
++    for worker_config in kv_cache_configs:
++        worker_config.kv_cache_layout = layout.name
++
+     # If auto-fit reduced max_model_len, sync the new value to workers.
+     # This is needed because workers were spawned before memory profiling
+     # and have the original (larger) max_model_len cached.
+diff --git a/vllm_cl/patch/patch_fused_recurrent.py b/vllm_cl/patch/patch_fused_recurrent.py
+index 8704c724..596a825a 100644
+--- a/vllm_cl/patch/patch_fused_recurrent.py
++++ b/vllm_cl/patch/patch_fused_recurrent.py
+@@ -329,6 +329,17 @@ def fused_sigmoid_gating_delta_rule_update_dlc(
+         raise NotImplementedError("DLC fused sigmoid gating does not support is_kda=True")
+     if beta != 1.0:
+         raise NotImplementedError("DLC fused sigmoid gating requires beta=1.0")
++    # The DLC descriptor indexes state pages by (sequence, candidate).
++    # A flat [B] tensor is one physical row and aliases pages after row 0.
++    # Preserve the existing 2-D speculative layout and use one row per
++    # request for non-speculative decode, including mixed prefill batches.
++    if ssm_state_indices is not None and ssm_state_indices.ndim == 1:
++        if cu_seqlens is None or cu_seqlens.numel() < 2:
++            raise ValueError("DLC GDN requires one or more sequence boundaries")
++        rows = cu_seqlens.numel() - 1
++        if not ssm_state_indices.numel() or ssm_state_indices.numel() % rows:
++            raise ValueError("DLC GDN state indices must contain complete rows")
++        ssm_state_indices = ssm_state_indices.reshape(rows, -1).clone()
+     output, final_state = torch.fused_sigmoid_gating_delta_rule_update(
+         q, k, v, a, b, A_log, dt_bias, initial_state, scale, threshold,
+         inplace_final_state, cu_seqlens, ssm_state_indices,
+diff --git a/vllm_cl/patch_import_manifest.yaml b/vllm_cl/patch_import_manifest.yaml
+index 4657f3a1..23029dbb 100644
+--- a/vllm_cl/patch_import_manifest.yaml
++++ b/vllm_cl/patch_import_manifest.yaml
+@@ -211,7 +211,11 @@ patches:
+     vllm_modules:
+       - vllm.v1.engine.core
+       - vllm.v1.executor.abstract
++      - vllm.v1.attention.backends.utils
+     watched_symbols:
++      - resolve_kv_cache_layout
++      - Executor.get_supported_kv_cache_layouts
++      - Executor.set_kv_cache_layout
+       - EngineCore
+       - EngineCoreProc
+       - EngineCoreProc.run_engine_core
+@@ -398,3 +402,14 @@ patches:
+     watched_symbols:
+       - prepare_lens
+       - tensor_cache
++  - dlc_file: vllm_cl/patch/models/patch_qwen4.py
++    vllm_modules:
++      - vllm.renderers.hf
++      - vllm.transformers_utils.config
++      - vllm.model_executor.models.config
++      - vllm.model_executor.models.registry
++    watched_symbols:
++      - safe_apply_chat_template
++      - _CONFIG_REGISTRY
++      - MODELS_CONFIG_MAP
++      - ModelRegistry.register_model
+diff --git a/vllm_cl/platform.py b/vllm_cl/platform.py
+index 37d9a853..76f189aa 100644
+--- a/vllm_cl/platform.py
++++ b/vllm_cl/platform.py
+@@ -184,6 +184,11 @@ class DLCPlatform(Platform):
+         parallel_config = vllm_config.parallel_config
+         model_config = vllm_config.model_config
+         apply_index_topk_override_to_config(vllm_config)
++        hf = getattr(model_config, "hf_config", None)
++        if getattr(hf, "model_type", None) in ("qwen4_moe", "qwen4_moe_text"):
++            from vllm_cl.qwen4.config import align_shared_activation
++
++            align_shared_activation(vllm_config.compilation_config)
+ 
+         if parallel_config.worker_cls == "auto":
+             parallel_config.worker_cls = "vllm_cl.worker.dlc_worker.DLCWorker"
+diff --git a/vllm_cl/qwen4/__init__.py b/vllm_cl/qwen4/__init__.py
+new file mode 100644
+index 00000000..e69de29b
+diff --git a/vllm_cl/qwen4/batch.py b/vllm_cl/qwen4/batch.py
+new file mode 100644
+index 00000000..04a39687
+--- /dev/null
++++ b/vllm_cl/qwen4/batch.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Slice V1 prefill metadata consistently, retaining original physical addresses."""
++
++from dataclasses import replace
++
++import torch
++
++
++def single_request(fn, input_ids, positions, segments):
++    from vllm.forward_context import get_forward_context
++    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++
++    context = get_forward_context()
++    original, slots = context.attn_metadata, context.slot_mapping
++    outputs = []
++    first_moe = context.moe_layer_index
++    try:
++        for i, (req, a, b, start, ids, plan) in enumerate(segments):
++            n = b - a
++            context.moe_layer_index = first_moe
++            if not n:
++                continue
++            bounds = torch.tensor([0, n], dtype=torch.int32, device="cpu").to(
++                input_ids.device
++            )
++            previous = torch.tensor([start > 0], dtype=torch.bool, device="cpu").to(
++                input_ids.device
++            )
++            by_group = {}
++            for name, meta in original.items():
++                if id(meta) in by_group:
++                    continue
++                if isinstance(meta, GDNAttentionMetadata):
++                    idx = meta.non_spec_state_indices_tensor[i : i + 1].clone()
++                    decode = i < meta.num_decodes
++                    m = replace(
++                        meta,
++                        num_prefills=int(not decode),
++                        num_decodes=int(decode),
++                        num_prefill_tokens=0 if decode else n,
++                        num_decode_tokens=n if decode else 0,
++                        num_actual_tokens=n,
++                        has_initial_state=previous,
++                        non_spec_query_start_loc=bounds,
++                        non_spec_state_indices_tensor=idx,
++                        prefill_state_indices=idx,
++                        prefill_query_start_loc=bounds,
++                        prefill_has_initial_state=previous,
++                        chunk_indices=None,
++                        chunk_offsets=None,
++                    )
++                else:
++                    m = replace(
++                        meta,
++                        num_actual_tokens=n,
++                        max_query_len=n,
++                        query_start_loc=bounds,
++                        sdpa_start_loc=bounds,
++                        max_seq_len=start + n,
++                        seq_lens=meta.seq_lens[i : i + 1].clone(),
++                        block_table=meta.block_table[i : i + 1].clone(),
++                        slot_mapping=meta.slot_mapping[a:b].clone(),
++                    )
++                by_group[id(meta)] = m
++            context.attn_metadata = {k: by_group[id(v)] for k, v in original.items()}
++            context.slot_mapping = {
++                k: v[a:b] if v is not None else None for k, v in slots.items()
++            }
++            outputs.append(
++                fn(
++                    input_ids[a:b].clone(),
++                    positions[a:b].clone(),
++                    segments=[(req, 0, n, start, ids, plan)],
++                )
++            )
++    finally:
++        context.attn_metadata, context.slot_mapping = original, slots
++    return torch.cat(outputs)
+diff --git a/vllm_cl/qwen4/chat.py b/vllm_cl/qwen4/chat.py
+new file mode 100644
+index 00000000..e76b5d83
+--- /dev/null
++++ b/vllm_cl/qwen4/chat.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Use the checkpoint's segment encoder without converting control tokens to text."""
++
++from functools import wraps
++
++
++def install_chat():
++    from vllm.renderers import hf
++
++    original = hf.safe_apply_chat_template
++    if getattr(original, "_dlc_qwen4", False):
++        return
++
++    @wraps(original)
++    def apply(
++        model_config,
++        tokenizer,
++        conversation,
++        *,
++        tools=None,
++        chat_template=None,
++        tokenize=True,
++        **kwargs,
++    ):
++        if getattr(model_config.hf_config, "model_type", None) not in (
++            "qwen4_moe",
++            "qwen4_moe_text",
++        ):
++            return original(
++                model_config,
++                tokenizer,
++                conversation,
++                tools=tools,
++                chat_template=chat_template,
++                tokenize=tokenize,
++                **kwargs,
++            )
++        if chat_template or kwargs.get("continue_final_message"):
++            raise ValueError(
++                "Qwen4 cannot override templates or continue assistant turns"
++            )
++        allowed = {
++            "add_generation_prompt",
++            "enable_thinking",
++            "reasoning_effort",
++            "preserve_thinking",
++        }
++        options = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
++        return tokenizer.apply_chat_template(
++            conversation=conversation,
++            tools=tools or [],
++            tokenize=True,
++            return_dict=False,
++            **options,
++        )
++
++    apply._dlc_qwen4 = True
++    hf.safe_apply_chat_template = apply
+diff --git a/vllm_cl/qwen4/config.py b/vllm_cl/qwen4/config.py
+new file mode 100644
+index 00000000..65dd1409
+--- /dev/null
++++ b/vllm_cl/qwen4/config.py
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Keep the checkpoint's native identifiers and vLLM's layer layout."""
++
++from copy import deepcopy
++
++from vllm.models.qwen4_exp.config import (
++    Qwen4ExpConfig,
++    Qwen4ExpTextConfig,
++    Qwen4ExpVisionConfig,
++)
++
++
++class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
++    model_type = "qwen4_moe_text"
++
++    def __init__(self, **values):
++        values = deepcopy(values)
++        if values.get("layer_types"):
++            values["layer_types"] = [
++                "full_attention"
++                if t in ("indexed_attention", "qwen_sparse_attention")
++                else t
++                for t in values["layer_types"]
++            ]
++            if not any(k.startswith("indexer_") for k in values):
++                raise ValueError("Qwen4 MoE needs QSA indexer parameters")
++        super().__init__(**values)
++
++
++class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
++    model_type = "qwen4_moe_vision"
++
++    def __init__(self, **values):
++        super().__init__(**values)
++
++
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    model_type = "qwen4_moe"
++    sub_configs = {
++        "text_config": Qwen4MoeTextConfig,
++        "vision_config": Qwen4MoeVisionConfig,
++    }
++
++    def __init__(self, **values):
++        super().__init__(**deepcopy(values))
++
++
++def align_shared_activation(compilation):
++    """Match the shared expert's eager rounding when compilation defaults to native ops."""
++    ops = compilation.custom_ops
++    # The out-of-tree registration key is case sensitive (DLCSiluAndMul).
++    # Respect an explicit per-op override and keep all other dispatches unchanged.
++    if "none" in ops and not {"+SiluAndMul", "-SiluAndMul"}.intersection(ops):
++        compilation.custom_ops = [*ops, "+SiluAndMul"]
++
++
++def install():
++    from vllm.model_executor.models.config import (
++        MODELS_CONFIG_MAP,
++        Qwen4ExpForCausalLMConfig,
++    )
++    from vllm.model_executor.models.registry import ModelRegistry
++    from vllm.transformers_utils.config import _CONFIG_REGISTRY, _register_config_class
++
++    for cls in (Qwen4MoeConfig, Qwen4MoeTextConfig, Qwen4MoeVisionConfig):
++        _CONFIG_REGISTRY[cls.model_type] = cls
++        _register_config_class(cls.model_type, cls)
++    for name in ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM"):
++        ModelRegistry.register_model(name, f"vllm_cl.qwen4.model:{name}")
++        MODELS_CONFIG_MAP[name] = Qwen4ExpForCausalLMConfig
++
++
++def install_mtp():
++    from vllm.config.speculative import SpeculativeConfig
++    from vllm.model_executor.models.registry import ModelRegistry
++
++    original = SpeculativeConfig.hf_config_override
++    if getattr(original, "_dlc_qwen4", False):
++        return
++    from vllm.model_executor.models.config import (
++        MODELS_CONFIG_MAP,
++        Qwen4ExpForCausalLMConfig,
++    )
++
++    MODELS_CONFIG_MAP["Qwen4MoeMTP"] = Qwen4ExpForCausalLMConfig
++    ModelRegistry.register_model("Qwen4MoeMTP", "vllm_cl.qwen4.mtp:Qwen4MoeMTP")
++
++    def convert(hf_config):
++        if hf_config.model_type not in ("qwen4_moe", "qwen4_moe_text"):
++            return original(hf_config)
++        c = hf_config.get_text_config()
++        for k in ("mrope_section", "mrope_interleaved"):
++            c.rope_parameters.pop(k, None)
++        if c.mtp_num_hidden_layers != 1 or c.hc_count != 4:
++            raise ValueError("DLC Qwen4 requires one MTP layer and four streams")
++        hf_config.update(
++            dict(
++                model_type="qwen4_exp_mtp",
++                architectures=["Qwen4MoeMTP"],
++                n_predict=1,
++                hc_mult=4,
++                index_share_for_mtp_iteration=False,
++            )
++        )
++        return hf_config
++
++    convert._dlc_qwen4 = True
++    SpeculativeConfig.hf_config_override = staticmethod(convert)
+diff --git a/vllm_cl/qwen4/graph.py b/vllm_cl/qwen4/graph.py
+new file mode 100644
+index 00000000..adf807e9
+--- /dev/null
++++ b/vllm_cl/qwen4/graph.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Stage request-specific PLE history and retain raw QSA keys around V1 replay."""
++
++import os
++
++import torch
++import torch.nn.functional as F
++
++from .ple import ngram_ids
++from .sparse import append_groups
++
++
++class DecodeBuffers:
++    def __init__(self, model, n, device):
++        self.n = n
++        self.index = torch.zeros(n * 16, device=device, dtype=torch.int32)
++        self.odd = torch.zeros(n * 16, 1, device=device, dtype=torch.bool)
++        self.owned = torch.zeros(n * 16, 1, device=device, dtype=torch.bfloat16)
++        self.history = torch.zeros(n, 9, 8192, device=device, dtype=torch.bfloat16)
++        self.norm = torch.zeros(n, 8192, device=device, dtype=torch.bfloat16)
++        self.raw = {
++            i: torch.zeros(n, 128, device=device, dtype=torch.bfloat16)
++            for i in model.prefixes.layers
++        }
++        self.cs = torch.zeros(n, 64, device=device, dtype=torch.bfloat16)
++        self.replays = 0
++
++    def prepare(self, model, rows, input_ids):
++        p = model.layers[1].ple
++        ids = []
++        states = []
++        current = input_ids.cpu().long() if model.async_ids else None
++        for i, (req, a, b, start, tokens, plan) in enumerate(rows):
++            state = model.requests.get(req, {}) if start else {}
++            if plan is not None and state.get("length", 0) != start:
++                state = model.prefixes.restore(plan, start, input_ids.device)
++            if state.get("length", 0) != start or a != i or b != i + 1:
++                raise ValueError("Qwen4 graph request state mismatch")
++            if current is not None:
++                tokens = torch.cat(
++                    (state.get("previous_tokens", current[:0]), current[i : i + 1])
++                )
++            ids.append(
++                ngram_ids(
++                    tokens,
++                    p.layer_multipliers,
++                    p.ngram_heads_offsets,
++                    p.ngram_heads_vocab_sizes,
++                )[-1]
++            )
++            if start:
++                self.history[i].copy_(state["ple"])
++            else:
++                self.history[i].zero_()
++            states.append((state, tokens))
++        local = (
++            F.pad(torch.stack(ids).flatten(), (0, (self.n - len(ids)) * 16), value=-1)
++            - p.start
++        )
++        owned = (local >= 0) & (local < p.rows)
++        safe = torch.where(owned, local, 0)
++        self.index.copy_((safe // 2).int())
++        self.owned.copy_(owned[:, None].bfloat16())
++        self.odd.copy_((safe % 2).bool()[:, None])
++        return states
++
++    def embedding(self, p):
++        first, second = F.embedding(self.index, p.packed).chunk(2, -1)
++        return torch.where(self.odd, second, first) * self.owned
++
++    def convolution(self, w, norm):
++        self.norm.copy_(norm)
++        return (
++            sum(self.history[:, i * 3, :] * w[:, 0, i] for i in range(3))
++            + norm * w[:, 0, 3]
++        )
++
++    def commit(self, model, rows, states):
++        from .text import Segment
++
++        for i, (req, a, b, start, _, plan) in enumerate(rows):
++            state, tokens = states[i]
++            state["length"] = start + 1
++            if model.async_ids:
++                state["previous_tokens"] = tokens[-2:].clone()
++            state["ple"] = torch.cat((self.history[i, 1:], self.norm[i : i + 1]))
++            for layer, raw in self.raw.items():
++                norm = model.layers[layer].self_attn.indexer.k_layernorm
++                append_groups(
++                    raw[i : i + 1],
++                    self.cs[i : i + 1],
++                    state.setdefault(layer, {}),
++                    norm,
++                    start,
++                )
++            model.requests[req] = state
++            if plan and (start + 1) % plan[0] == 0:
++                state["history"] = {start + 1: state["ple"]}
++                model.prefixes.save(Segment(a, b, start, tokens, state, plan))
++        if self.replays in (1, 10, 100, 1000) or os.getenv("QWEN4_GRAPH_STATS") == "1":
++            from vllm.distributed import get_tensor_model_parallel_rank
++
++            if get_tensor_model_parallel_rank() == 0:
++                print(
++                    "Qwen4 graph replay",
++                    self.n,
++                    self.replays,
++                    "live",
++                    len(rows),
++                    flush=True,
++                )
++
++
++def dispatch(target, wrapped, args, kwargs):
++    model = target.model
++    rows = kwargs.get("qwen4_segments")
++    if rows and os.getenv("QWEN4_EAGER_REPLAY") == "1":
++        return target(*args, **kwargs)
++    ids = kwargs.get("input_ids")
++    if ids is None and args:
++        ids = args[0]
++    if (
++        ids is None
++        or model.depth
++        or (rows and any(b - a != 1 or start >= 2051 for _, a, b, start, _, _ in rows))
++    ):
++        if rows and os.getenv("QWEN4_GRAPH_STATS") == "1":
++            from vllm.distributed import get_tensor_model_parallel_rank
++
++            if get_tensor_model_parallel_rank() == 0:
++                print(
++                    "Qwen4 graph fallback",
++                    [(r[3], r[2] - r[1]) for r in rows],
++                    flush=True,
++                )
++        return target(*args, **kwargs)
++    n = len(ids)
++    if n not in model.graph_buffers:
++        model.graph_buffers[n] = DecodeBuffers(model, n, ids.device)
++    buffers = model.graph_buffers[n]
++    if rows:
++        states = buffers.prepare(model, rows, ids)
++        previous = buffers.replays
++    model.active_graph = buffers
++    try:
++        result = wrapped(*args, **kwargs)
++    finally:
++        model.active_graph = None
++    if rows:
++        if buffers.replays != previous + 1:
++            raise RuntimeError("Qwen4 expected one captured decode replay")
++        buffers.commit(model, rows, states)
++    return result
+diff --git a/vllm_cl/qwen4/model.py b/vllm_cl/qwen4/model.py
+new file mode 100644
+index 00000000..8702a1df
+--- /dev/null
++++ b/vllm_cl/qwen4/model.py
+@@ -0,0 +1,57 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Qwen4 MoE inference on DLC through the V1 runner."""
++
++import os
++
++from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLMBase
++
++
++class Qwen4MoeForCausalLM(Qwen3_5ForCausalLMBase):
++    def __init__(self, *, vllm_config, prefix=""):
++        from .text import initialize
++
++        initialize(self, vllm_config, prefix)
++
++    def forward(
++        self,
++        input_ids,
++        positions,
++        intermediate_tensors=None,
++        inputs_embeds=None,
++        qwen4_segments=None,
++        **kwargs,
++    ):
++        if (
++            os.getenv("QWEN4_ISOLATE_PREFILL") == "1"
++            and qwen4_segments
++            and len(qwen4_segments) > 1
++            and any(r[2] - r[1] > 1 for r in qwen4_segments)
++        ):
++            from .batch import single_request
++
++            return single_request(self.model, input_ids, positions, qwen4_segments)
++        return self.model(
++            input_ids, positions, intermediate_tensors, inputs_embeds, qwen4_segments
++        )
++
++    def dlc_decode_graph(self, wrapped, args, kwargs):
++        from .graph import dispatch
++
++        return dispatch(self, wrapped, args, kwargs)
++
++    def dlc_graph_replayed(self):
++        buffers = self.model.active_graph
++        if buffers is not None:
++            buffers.replays += 1
++
++    def get_mtp_target_hidden_states(self):
++        return self.model.feedback
++
++    def load_weights(self, weights):
++        from .text import load
++
++        return load(self, weights)
++
++
++class Qwen4MoeForConditionalGeneration(Qwen4MoeForCausalLM):
++    """Native conditional checkpoint, text path."""
+diff --git a/vllm_cl/qwen4/mtp.py b/vllm_cl/qwen4/mtp.py
+new file mode 100644
+index 00000000..8a21d601
+--- /dev/null
++++ b/vllm_cl/qwen4/mtp.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Native Qwen4 speculative head with four-stream feedback on DLC."""
++
++import torch
++from torch import nn
++from vllm.model_executor.layers.attention.attention import get_attention_context
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
++from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
++from vllm.models.qwen4_exp.common.hyperconnection import (
++    GatedResidual,
++    GroupedGemmaRMSNorm,
++    HyperConnectionConfig,
++)
++
++from .rollback import rewind
++from .text import Decoder, Segment
++
++
++class Predictor(nn.Module):
++    hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper
++
++    def __init__(self, cfg, prefix):
++        super().__init__()
++        c = self.config = cfg.model_config.hf_text_config
++        self.is_fused_shared_expert_enabled = False
++        d = c.hidden_size
++        h = d * c.hc_count
++        hc = HyperConnectionConfig(
++            hc_count=c.hc_count,
++            hidden_size=d,
++            hc_lowrank=c.hc_lowrank,
++            rms_norm_eps=c.rms_norm_eps,
++            hc_per_branch_norm=True,
++        )
++        self.embed_tokens = VocabParallelEmbedding(c.vocab_size, d)
++        self.fc_embedding = nn.Linear(d, d, bias=False)
++        self.fc_hidden = nn.Linear(d, d, bias=False)
++        self.pre_fc_norm_embedding = GroupedGemmaRMSNorm(
++            d, group_size=None, eps=c.rms_norm_eps, dtype=torch.bfloat16
++        )
++        self.pre_fc_norm_hidden = GroupedGemmaRMSNorm(
++            h, group_size=None, eps=c.rms_norm_eps, dtype=torch.bfloat16
++        )
++        self.layers = nn.ModuleList(
++            [
++                Decoder(
++                    cfg,
++                    c.num_hidden_layers,
++                    f"{prefix}.layers.{c.num_hidden_layers}",
++                    hc,
++                    draft=True,
++                )
++            ]
++        )
++        self.hyper_connection_mixer = GatedResidual(hc, use_combine=False)
++        self.depth = cfg.speculative_config.num_speculative_tokens
++        self.req_ids = []
++        self.requests = {}
++
++    def load_weights(self, weights):
++        return Qwen3_5Model.load_weights(self, weights)
++
++    def segments(self, positions, x):
++        meta, _, _, _ = get_attention_context(self.layers[0].self_attn.attn.layer_name)
++        if meta is None:
++            return [Segment(0, len(x), 0, None, {})]
++        bounds = meta.query_start_loc.cpu().tolist()
++        pos = positions.cpu().tolist()
++        rows = []
++        for i, (a, b) in enumerate(zip(bounds, bounds[1:])):
++            if b <= a:
++                continue
++            if i >= len(self.req_ids):
++                raise ValueError("missing Qwen4 draft request identity")
++            req = self.req_ids[i]
++            start = pos[a]
++            state = {"depth": self.depth} if start == 0 else self.requests[req]
++            rewind(state, start, self.depth)
++            state["length"] = start + b - a
++            self.requests[req] = state
++            rows.append(Segment(a, b, start, None, state))
++        if sum(row.n for row in rows) != len(x):
++            raise ValueError("Qwen4 draft needs a compact batch")
++        return rows
++
++    def forward(self, input_ids, positions, hidden_states, inputs_embeds=None):
++        x = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
++        emb = self.fc_embedding(self.pre_fc_norm_embedding(x))
++        h = self.pre_fc_norm_hidden(hidden_states).view(-1, 4, self.config.hidden_size)
++        x = (self.fc_hidden(h) + emb[:, None, :]).flatten(-2)
++        x = self.layers[0](x, positions, self.segments(positions, x))
++        return self.hyper_connection_mixer.mix(x)[0], x
++
++
++class Qwen4MoeMTP(nn.Module):
++    def __init__(self, *, vllm_config, prefix=""):
++        super().__init__()
++        c = self.config = vllm_config.model_config.hf_text_config
++        self.model = Predictor(vllm_config, maybe_prefix(prefix, "model"))
++        self.lm_head = ParallelLMHead(
++            c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
++        )
++        self.logits_processor = LogitsProcessor(c.vocab_size)
++
++    def embed_input_ids(self, input_ids):
++        return self.model.embed_tokens(input_ids)
++
++    def forward(
++        self, input_ids, positions, hidden_states=None, inputs_embeds=None, **kwargs
++    ):
++        return self.model(input_ids, positions, hidden_states, inputs_embeds)
++
++    def compute_logits(self, hidden_states, spec_step_idx=0):
++        return self.logits_processor(self.lm_head, hidden_states)
++
++    def load_weights(self, weights):
++        seen = set()
++
++        def remap():
++            for name, value in weights:
++                if name.startswith("mtp."):
++                    if name in seen:
++                        raise ValueError(f"duplicate MTP key {name}")
++                    seen.add(name)
++                    yield "model." + name[4:], value
++                elif name == "model.language_model.embed_tokens.weight":
++                    yield "model.embed_tokens.weight", value
++                elif name == "lm_head.weight":
++                    yield name, value
++
++        loaded = AutoWeightsLoader(self).load_weights(remap())
++        if len(seen) != 31:
++            raise ValueError(f"Expected 31 Qwen4 MTP keys, got {len(seen)}")
++        print(
++            "Qwen4 MTP load",
++            len(seen),
++            len(loaded),
++            torch.dlc.memory_allocated(),
++            flush=True,
++        )
++        return loaded
+diff --git a/vllm_cl/qwen4/ple.py b/vllm_cl/qwen4/ple.py
+new file mode 100644
+index 00000000..e6c7a59c
+--- /dev/null
++++ b/vllm_cl/qwen4/ple.py
+@@ -0,0 +1,136 @@
++# SPDX-License-Identifier: Apache-2.0
++"""PLE with row-sharded, paired BF16 storage and exact int64 IDs."""
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++from vllm.distributed import tensor_model_parallel_all_reduce
++from vllm.models.qwen4_exp.common.hyperconnection import GroupedGemmaRMSNorm
++
++SHARD_ROWS = 1_250_028
++PARTS = 128
++BUFFERS = ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
++
++
++def ngram_ids(tokens, multipliers, offsets, sizes, eos=248044):
++    """Hash one request including at most two prior IDs, on the host."""
++    if tokens.dtype != torch.int64 or tokens.ndim != 1:
++        raise ValueError("PLE needs a 1D INT64 token sequence")
++    padded = F.pad(tokens, (2, 0), value=eos)
++    prev = padded[1:-1]
++    older = torch.where(prev == eos, eos, padded[:-2])
++    bigram = tokens * multipliers[0] ^ (prev * multipliers[1])
++    trigram = bigram ^ (older * multipliers[2])
++    return torch.cat(
++        [
++            x[:, None] % s + o
++            for x, s, o in zip((bigram, trigram), sizes.chunk(2), offsets.chunk(2))
++        ],
++        -1,
++    )
++
++
++class PairedTable(nn.Module):
++    def __init__(self, rank, world):
++        super().__init__()
++        if world not in (4, 8) or not 0 <= rank < world:
++            raise ValueError("Qwen4 PLE needs TP4 or TP8")
++        self.rank = rank
++        self.parts = PARTS // world
++        self.rows = self.parts * SHARD_ROWS
++        self.start = rank * self.rows
++        self.packed = nn.Parameter(
++            torch.empty(self.rows // 2, 256, dtype=torch.bfloat16), requires_grad=False
++        )
++        self.loaded = set()
++
++    def load_shard(self, part, weight):
++        if part in self.loaded or not 0 <= part < PARTS:
++            raise ValueError(f"invalid or duplicate PLE shard {part}")
++        if weight.shape != (SHARD_ROWS, 128) or weight.dtype != torch.bfloat16:
++            raise ValueError(f"wrong PLE shard {part} shape or dtype")
++        local = part - self.rank * self.parts
++        if 0 <= local < self.parts:
++            n = SHARD_ROWS // 2
++            self.packed[local * n : (local + 1) * n].copy_(weight.reshape(n, 256))
++        self.loaded.add(part)
++
++    def local_rows(self, ids):
++        local = ids - self.start
++        owned = (local >= 0) & (local < self.rows)
++        safe = torch.where(owned, local, 0)
++        index = (safe // 2).reshape(-1).to(self.packed.device, dtype=torch.int32)
++        pair = F.embedding(index, self.packed)
++        first, second = pair.chunk(2, dim=-1)
++        odd = (safe % 2).reshape(-1, 1).to(self.packed.device, dtype=torch.bool)
++        out = torch.where(odd, second, first)
++        return out * owned.reshape(-1, 1).to(out.device, dtype=out.dtype)
++
++
++class PLE(PairedTable):
++    def __init__(self, config, rank, world):
++        super().__init__(rank, world)
++        d = config.hidden_size
++        h = d * config.hc_count
++        self.norm_key, self.norm_query, self.norm_conv = (
++            GroupedGemmaRMSNorm(
++                h, eps=config.rms_norm_eps, group_size=d, dtype=torch.bfloat16
++            )
++            for _ in range(3)
++        )
++        self.key_proj = nn.Linear(d, h, bias=False)
++        self.value_proj = nn.Linear(d, d, bias=False)
++        self.conv1d = nn.Conv1d(h, h, 4, groups=h, bias=False, dilation=3)
++
++    def forward(self, x, batch):
++        graph = batch[0].state.get("graph")
++        if graph is not None:
++            lookup = graph.embedding(self).reshape(len(x), 2048)
++        else:
++            ids = torch.cat(
++                [
++                    ngram_ids(
++                        row.tokens,
++                        self.layer_multipliers,
++                        self.ngram_heads_offsets,
++                        self.ngram_heads_vocab_sizes,
++                    )[-row.n :]
++                    for row in batch
++                ]
++            )
++            lookup = self.local_rows(ids).reshape(len(ids), 2048)
++        # The gathered 128-wide rows have physical padding. Materialize the
++        # merged 2048-wide rows before DLCCL inspects the backing storage.
++        compact = lookup.new_empty(lookup.shape)
++        compact.copy_(lookup)
++        emb = tensor_model_parallel_all_reduce(compact)
++        key = self.norm_key(self.key_proj(emb)).view(-1, 4, 2048)
++        query = self.norm_query(x).view(-1, 4, 2048)
++        gate = (key * query).sum(-1, keepdim=True) * (2048**-0.5)
++        gate = gate.sign() * gate.abs().clamp_min(1.0e-6).sqrt()
++        value = (gate.sigmoid() * self.value_proj(emb).unsqueeze(1)).flatten(1)
++        norm = self.norm_conv(value)
++        if graph is not None:
++            return x + (value + F.silu(graph.convolution(self.conv1d.weight, norm)))
++        out = []
++        for row in batch:
++            data = norm[row.begin : row.end]
++            prev = row.state.get("ple")
++            if prev is None:
++                prev = data.new_zeros(9, data.shape[-1])
++            buf = torch.cat((prev, data))
++            if row.state.get("depth"):
++                row.state["recent_ple"] = buf[-(9 + row.state["depth"]) :].clone()
++            row.state["ple"] = buf[-9:].clone()
++            if row.plan is not None:
++                size = row.plan[0]
++                for end in range(size - row.start % size, row.n + 1, size):
++                    row.state.setdefault("history", {})[row.start + end] = buf[
++                        end : end + 9
++                    ].clone()
++            conv = sum(
++                buf[i * 3 : i * 3 + row.n] * self.conv1d.weight[:, 0, i]
++                for i in range(4)
++            )
++            out.append(F.silu(conv))
++        return x + (value + torch.cat(out))
+diff --git a/vllm_cl/qwen4/prefix.py b/vllm_cl/qwen4/prefix.py
+new file mode 100644
+index 00000000..f68d672e
+--- /dev/null
++++ b/vllm_cl/qwen4/prefix.py
+@@ -0,0 +1,65 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Aligned checkpoints for the PLE history and one group of QSA keys per four IDs."""
++
++from dataclasses import dataclass
++from hashlib import sha256
++
++import torch
++
++
++@dataclass(frozen=True)
++class Block:
++    digest: bytes
++    ple: torch.Tensor
++    keys: dict[int, torch.Tensor]
++
++
++class PrefixStore:
++    """A bounded host mirror indexed by physical full-attention block id.
++
++    The V1 allocator owns lifetime. A block id may be reused so validate the
++    entire prefix chain, including the logical position, before a restore.
++    Never retain references into the worker's mutable input or device cache.
++    """
++
++    def __init__(self, layers):
++        self.layers = tuple(layers)
++        self.blocks = {}
++
++    @staticmethod
++    def _pages(plan, start, end):
++        size, pages, tokens = plan
++        if size % 4 or size < 12 or len(tokens) < end:
++            raise ValueError("invalid PLE/QSA checkpoint plan")
++        for n in range((start // size + 1) * size, end + 1, size):
++            page = int(pages[n // size - 1])
++            if page <= 0:
++                raise ValueError("invalid Qwen4 prefix block")
++            digest = sha256(memoryview(tokens[:n]).cast("B")).digest()
++            yield n, page, digest
++
++    def restore(self, plan, start, device):
++        if not start or start % plan[0]:
++            raise ValueError("Qwen4 prefix must end at a complete physical block")
++        blocks = []
++        for _, page, digest in self._pages(plan, 0, start):
++            block = self.blocks.get(page)
++            if block is None or block.digest != digest:
++                raise RuntimeError(f"Qwen4 missing or stale checkpoint for page {page}")
++            blocks.append(block)
++        state = {"length": start, "ple": blocks[-1].ple.to(device, copy=True)}
++        for i in self.layers:
++            state[i] = {"keys": torch.cat([b.keys[i] for b in blocks]).to(device)}
++        return state
++
++    def save(self, row):
++        size = row.plan[0]
++        histories = row.state.pop("history", {})
++        for n, page, digest in self._pages(row.plan, row.start, row.start + row.n):
++            keys = {
++                i: row.state[i]["keys"][(n - size) // 4 : n // 4].to("cpu", copy=True)
++                for i in self.layers
++            }
++            if any(len(k) != size // 4 for k in keys.values()):
++                raise RuntimeError("incomplete QSA block at checkpoint")
++            self.blocks[page] = Block(digest, histories[n].to("cpu", copy=True), keys)
+diff --git a/vllm_cl/qwen4/proposer.py b/vllm_cl/qwen4/proposer.py
+new file mode 100644
+index 00000000..42898ad4
+--- /dev/null
++++ b/vllm_cl/qwen4/proposer.py
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: Apache-2.0
++from vllm.v1.spec_decode.eagle import EagleProposer
++
++
++class Qwen4Proposer(EagleProposer):
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        self.hidden_size = self.draft_model_config.get_hidden_size() * 4
++        self.hidden_states = self.hidden_states.new_zeros(
++            (self.max_num_tokens, self.hidden_size)
++        )
++
++    def model_returns_tuple(self):
++        return True
+diff --git a/vllm_cl/qwen4/protocol.py b/vllm_cl/qwen4/protocol.py
+new file mode 100644
+index 00000000..8fedc628
+--- /dev/null
++++ b/vllm_cl/qwen4/protocol.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Collect native assistant token IDs without re-tokenizing generated text."""
++
++from importlib import import_module
++
++
++class AssistantStream:
++    """Emit complete reasoning, content and tool blocks. Never invoke a tool.
++
++    A delimiter may be split across network events. Accept only the original
++    token IDs and use the checkpoint parser for the XML-like tool payloads.
++    Text is buffered up to a real boundary so incomplete UTF-8 stays intact.
++    """
++
++    def __init__(self, tokenizer, prompt_ids):
++        self.tokenizer = tokenizer
++        module = import_module(
++            type(tokenizer).__module__.rsplit(".", 1)[0] + ".encoding_qwen4"
++        )
++        self.parse = module.parse_assistant_response_ids
++
++        def special(tag):
++            ids = tokenizer.tokenize_segment(tag, allow_special=True)
++            if len(ids) != 1:
++                raise ValueError("Qwen4 control token is unavailable")
++            return ids[0]
++
++        opening, self.close, self.tool, self.end_tool, self.end = map(
++            special,
++            ("<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_end|>"),
++        )
++        if list(prompt_ids[-2:]) == [opening, self.close]:
++            self.ids = [opening, self.close]
++        elif len(prompt_ids) and prompt_ids[-1] == opening:
++            self.ids = [opening]
++        else:
++            raise ValueError("Qwen4 requires the native generation prefix")
++        self.closed = False
++        self.sent = set()
++        self.count = 0
++
++    def _events(self, record, complete):
++        events = []
++        for name in ("reasoning_content", "content"):
++            if name == "content" and not complete:
++                continue
++            if name not in self.sent and record[name] is not None:
++                events.append((name, record[name]))
++                self.sent.add(name)
++        for tool in record["tool_calls"][self.count :]:
++            events.append(("tool_calls", tool))
++            self.count += 1
++        return events
++
++    def feed(self, token_ids):
++        events = []
++        for token in token_ids:
++            if self.closed:
++                break
++            self.ids.append(int(token))
++            if token == self.end:
++                self.closed = True
++                events.extend(self._events(self.parse(self.ids, self.tokenizer), True))
++            elif token in (self.close, self.end_tool):
++                events.extend(
++                    self._events(
++                        self.parse(self.ids, self.tokenizer), token == self.end_tool
++                    )
++                )
++        return events
++
++    def finish(self):
++        record = self.parse(self.ids, self.tokenizer)
++        self.closed = True
++        return self._events(record, True), record
+diff --git a/vllm_cl/qwen4/qsa.py b/vllm_cl/qwen4/qsa.py
+new file mode 100644
+index 00000000..1a12661c
+--- /dev/null
++++ b/vllm_cl/qwen4/qsa.py
+@@ -0,0 +1,152 @@
++# SPDX-License-Identifier: Apache-2.0
++import os
++
++import torch
++from torch import nn
++from vllm.model_executor.layers.attention.attention import get_attention_context
++from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
++from vllm.models.qwen4_exp.common.hyperconnection import GroupedGemmaRMSNorm
++
++from .sparse import append_groups, packed_gqa, paged_gqa, rotate, select
++
++
++class Indexer(nn.Module):
++    def __init__(self, c):
++        super().__init__()
++        self.index_qk_proj = nn.Linear(c.hidden_size, 640, bias=False)
++        self.q_layernorm = GroupedGemmaRMSNorm(
++            128, group_size=None, eps=c.rms_norm_eps, dtype=torch.bfloat16
++        )
++        self.k_layernorm = GroupedGemmaRMSNorm(
++            128, group_size=None, eps=c.rms_norm_eps, dtype=torch.bfloat16
++        )
++
++
++class QSA(Qwen3NextAttention):
++    def __init__(self, c, cfg, idx, prefix):
++        super().__init__(
++            c,
++            model_config=cfg.model_config,
++            cache_config=cfg.cache_config,
++            prefix=prefix,
++        )
++        self.indexer = Indexer(c)
++        self.idx = idx
++        self.packed = os.environ.get("QWEN4_PACKED_QSA", "1") == "1"
++        self.split_dense = os.environ.get("QWEN4_SPLIT_DENSE") == "1"
++
++    def _gqa(self, q, cache, table, ids, length):
++        if self.packed and length <= 65536:
++            return packed_gqa(q, cache, table, ids, length)
++        return paged_gqa(q, cache, table, ids)
++
++    def forward(self, positions, x, batch):
++        qkv, _ = self.qkv_proj(x)
++        qg, k, v = qkv.split([2 * self.q_size, self.kv_size, self.kv_size], -1)
++        q, gate = qg.reshape(-1, self.num_heads, 512).chunk(2, -1)
++        q = self.q_norm(q.contiguous())
++        k = self.k_norm(k.reshape(-1, 1, 256).contiguous())
++        from .vision import rotary_cache
++
++        cs = rotary_cache(self.rotary_emb.cos_sin_cache, positions).to(q.dtype)
++        q = rotate(q, cs).reshape(-1, self.q_size)
++        k = rotate(k, cs).reshape(-1, self.kv_size)
++        meta, layer, cache, _ = get_attention_context(self.attn.layer_name)
++        projected = self.indexer.index_qk_proj(x)
++        iq, ik = projected.split([512, 128], -1)
++        graph = batch[0].state.get("graph")
++        if graph is not None:
++            graph.raw[self.idx].copy_(ik)
++            if self.idx == 3:
++                graph.cs.copy_(cs)
++            out = self.attn(q, k, v.contiguous())
++            return self.o_proj(out * gate.reshape(-1, self.q_size).sigmoid())[0]
++        ids = None
++        groups = []
++        for row in batch:
++            state = row.state.setdefault(self.idx, {})
++            if row.state.get("depth"):
++                from .rollback import remember_group
++
++                remember_group(
++                    state,
++                    ik[row.begin : row.end],
++                    cs[row.begin : row.end],
++                    row.start + row.n,
++                    row.state["depth"],
++                )
++            groups.append(
++                append_groups(
++                    ik[row.begin : row.end],
++                    cs[row.begin : row.end],
++                    state,
++                    self.indexer.k_layernorm,
++                    row.start,
++                )
++            )
++        if meta is None or (
++            (not self.split_dense or len(batch) == 1)
++            and all(r.start + r.n <= 2051 for r in batch)
++        ):
++            out = self.attn(q, k, v.contiguous())
++        else:
++            layer.impl.do_kv_cache_update(
++                layer,
++                k.view(-1, 1, 256),
++                v.clone().view(-1, 1, 256),
++                cache,
++                meta.slot_mapping,
++            )
++            iq = rotate(self.indexer.q_layernorm(iq.reshape(-1, 4, 128)), cs)
++            outputs = []
++            for idx, row in enumerate(batch):
++                end = row.start + row.n
++                n = max(0, min(row.n, 2051 - row.start))
++                table = meta.block_table[idx]
++                if n:
++                    pos = torch.arange(row.start + 1, row.start + n + 1, device="cpu")[
++                        :, None
++                    ]
++                    columns = torch.arange(row.start + n, device="cpu")[None, :]
++                    dense = torch.where(columns < pos, columns, -1).int().to(q.device)
++                    outputs.append(
++                        self._gqa(
++                            q[row.begin : row.begin + n].view(-1, self.num_heads, 256),
++                            cache,
++                            table,
++                            dense,
++                            end,
++                        )
++                    )
++                if n < row.n:
++                    begin = row.begin + n
++                    ids = select(iq[begin : row.end], groups[idx], end)
++                    outputs.append(
++                        self._gqa(
++                            q[begin : row.end].view(-1, self.num_heads, 256),
++                            cache,
++                            table,
++                            ids,
++                            end,
++                        )
++                    )
++                    if not getattr(self, "_reported", False):
++                        from vllm.distributed import get_tensor_model_parallel_rank
++
++                        if get_tensor_model_parallel_rank() == 0:
++                            print(
++                                "Qwen4 sparse layer",
++                                self.idx,
++                                "first",
++                                row.start + n + 1,
++                                "last",
++                                end,
++                                "groups",
++                                len(groups[idx]),
++                                "page",
++                                cache.size(3),
++                                flush=True,
++                            )
++                        self._reported = True
++            out = torch.cat(outputs).view(-1, self.q_size)
++        return self.o_proj(out * gate.reshape(-1, self.q_size).sigmoid())[0]
+diff --git a/vllm_cl/qwen4/rollback.py b/vllm_cl/qwen4/rollback.py
+new file mode 100644
+index 00000000..bcfe0f07
+--- /dev/null
++++ b/vllm_cl/qwen4/rollback.py
+@@ -0,0 +1,79 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request-local suffixes needed after rejecting speculative tokens."""
++
++
++def remember_group(state, raw, cs, end, depth):
++    """Keep the open group and at most depth positions before it."""
++    import torch
++
++    if not depth:
++        return
++    size = min(end, depth + 3)
++    for key, value in (("raw", raw), ("cs", cs)):
++        prior = state.get("recent_" + key)
++        if len(value) < size and prior is not None:
++            value = torch.cat((prior, value))
++        if len(value) < min(end, 3):
++            raise ValueError("Qwen4 speculative history is incomplete")
++        state["recent_" + key] = value[-size:].clone()
++
++
++def rewind(state, start, depth):
++    """Keep committed positions. V1 overwrites rejected KV rows on reuse."""
++    end = state.get("length", 0)
++    drop = end - start
++    if drop == 0:
++        return
++    if not 0 < drop <= depth or start < 0:
++        raise ValueError(f"Qwen4 invalid speculative rollback {end} -> {start}")
++    if "ple" in state:
++        tail = state["recent_ple"][:-drop]
++        if len(tail) < 9:
++            raise ValueError("Qwen4 PLE history is incomplete")
++        state["recent_ple"] = tail
++        state["ple"] = tail[-9:].clone()
++    for idx, group in state.items():
++        if not isinstance(idx, int):
++            continue
++        if start // 4:
++            group["keys"] = group["keys"][: start // 4]
++        else:
++            group.pop("keys", None)
++        for name in ("raw", "cs"):
++            tail = group["recent_" + name][:-drop]
++            group["recent_" + name] = tail
++            if start % 4:
++                if len(tail) < start % 4:
++                    raise ValueError("Qwen4 partial group is incomplete")
++                group[name] = tail[-(start % 4) :].clone()
++            else:
++                group.pop(name, None)
++    state["length"] = start
++
++
++def verified_experts(mlp, hidden, batch):
++    """Isolate candidate positions from later, potentially rejected expert routes.
++
++    The fused MoE groups rows by expert. For more than one verification token,
++    a change to the last token can change the accumulation of an earlier one.
++    Keep full prefill chunks together and preserve the runner's logical layer
++    counter across the calls for this one decoder block.
++    """
++    import torch
++    from vllm.forward_context import get_forward_context
++
++    context = get_forward_context()
++    index = context.moe_layer_index
++    outputs = []
++    try:
++        for row in batch:
++            width = row.n
++            if row.start and row.n <= row.state.get("depth", 0) + 1:
++                width = 1
++            for start in range(row.begin, row.end, width):
++                context.moe_layer_index = index
++                outputs.append(mlp(hidden[start : start + width].contiguous()))
++    except Exception:
++        context.moe_layer_index = index
++        raise
++    return torch.cat(outputs)
+diff --git a/vllm_cl/qwen4/scheduler.py b/vllm_cl/qwen4/scheduler.py
+new file mode 100644
+index 00000000..1df2de98
+--- /dev/null
++++ b/vllm_cl/qwen4/scheduler.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Admit at most one new prefill each step without serializing active decodes."""
++
++from vllm.v1.core.sched.scheduler import Scheduler
++
++
++class Qwen4Scheduler(Scheduler):
++    def schedule(self, throttle_prefills=False):
++        cap = self.max_num_active_reqs
++        # A freshly admitted prompt gets the entire prefill quota. Shorter
++        # requests must not shift the first recurrent chunk of a longer one.
++        pending = any(
++            req.num_computed_tokens < req.num_prompt_tokens for req in self.running
++        )
++        limit = (
++            len(self.running) + self.num_waiting_for_streaming_input + int(not pending)
++        )
++        self.max_num_active_reqs = min(cap, limit)
++        try:
++            return super().schedule(throttle_prefills=throttle_prefills)
++        finally:
++            self.max_num_active_reqs = cap
+diff --git a/vllm_cl/qwen4/sparse.py b/vllm_cl/qwen4/sparse.py
+new file mode 100644
+index 00000000..065ac92d
+--- /dev/null
++++ b/vllm_cl/qwen4/sparse.py
+@@ -0,0 +1,162 @@
++# SPDX-License-Identifier: Apache-2.0
++"""QSA grouped index and sparse attention primitives for eager execution."""
++
++import torch
++from torch.nn import functional as F
++
++
++def rotate(x, cs):
++    cos, sin = cs.reshape(len(x), 1, 64).chunk(2, -1)
++    a, b = x[..., :64].chunk(2, -1)
++    return torch.cat((a * cos - b * sin, b * cos + a * sin, x[..., 64:]), -1)
++
++
++def append_groups(raw, cs, state, norm, start):
++    """Keep incomplete raw groups and their rotation, append complete groups once."""
++    keys = state.get("keys")
++    if not len(raw):
++        return keys
++    if start % 4:
++        raw = torch.cat((state["raw"], raw))
++        cs = torch.cat((state["cs"], cs))
++    n = len(raw) // 4 * 4
++    if n:
++        pooled = raw[:n].float().reshape(-1, 4, 128).mean(1).to(raw.dtype)
++        completed = rotate(norm(pooled).unsqueeze(1), cs[:n:4]).squeeze(1)
++        keys = completed if keys is None else torch.cat((keys, completed))
++        state["keys"] = keys
++    if n < len(raw):
++        state["raw"] = raw[n:].clone()
++        state["cs"] = cs[n:].clone()
++    else:
++        state.pop("raw", None)
++        state.pop("cs", None)
++    return keys
++
++
++def select(q, keys, length):
++    """All queries here have at least 512 complete groups, so tails are compact."""
++    if length - len(q) + 1 < 2052 or len(keys) != length // 4:
++        raise ValueError("invalid sparse QSA range")
++    device = q.device
++    if device.type == "dlc":
++        pages = (len(keys) + 63) // 64
++        padded = keys.new_zeros((pages, 64, 128))
++        padded.view(-1, 128)[: len(keys)].copy_(keys)
++        table = (
++            torch.arange(pages, dtype=torch.int32, device="cpu").view(1, -1).to(device)
++        )
++        bounds = torch.tensor([0, len(q)], dtype=torch.int32, device="cpu").to(device)
++        lengths = torch.tensor([length], dtype=torch.int32, device="cpu").to(device)
++        return torch.dlc_vllm_kpool_select_topk(
++            q.clone(),
++            torch.ones((len(q), 4), device=device),
++            padded,
++            table,
++            bounds,
++            lengths,
++            2048,
++            4,
++            128**-0.5,
++            1.0,
++        )
++    scores = (q.float() @ keys.float().T).relu().sum(1)
++    rows = torch.arange(length - len(q) + 1, length + 1)[:, None]
++    scores.masked_fill_(torch.arange(len(keys)) >= rows // 4, -torch.inf)
++    groups = scores.argsort(descending=True, stable=True)[:, :512]
++    ids = (groups[:, :, None] * 4 + torch.arange(4)).flatten(1)
++    tail = rows // 4 * 4 + torch.arange(3)
++    return torch.cat((ids, torch.where(tail < rows, tail, -1)), 1).int()
++
++
++def paged_gqa(q, cache, pages, selected, chunk=16):
++    """Attend only to selected positions. Cache is [2,blocks,1,page,256]."""
++    if not len(q):
++        return torch.empty_like(q)
++    if cache.ndim != 5 or cache.size(2) != 1 or cache.shape[-1] != 256:
++        raise ValueError("Qwen4 requires independent single-head K/V pages")
++    if selected.ndim != 2 or selected.size(0) != len(q) or chunk <= 0:
++        raise ValueError("invalid QSA selection dimensions or chunk size")
++    if cache.size(1) < 2 or pages.numel() == 0 or selected.size(1) == 0:
++        return torch.zeros_like(q)
++    size = cache.size(3)
++    outputs = []
++    for lo in range(0, len(q), chunk):
++        x = q[lo : lo + chunk]
++        ids = selected[lo : lo + chunk]
++        valid = (ids >= 0) & (ids < pages.numel() * size)
++        safe = ids.clamp(0, pages.numel() * size - 1)
++        block = pages.index_select(0, (safe.flatten() // size).long()).view_as(ids)
++        valid = valid & (block > 0) & (block < cache.size(1))
++        # Use an existing valid page for masked lanes. Never dereference -1 or block 0.
++        slots = (torch.where(valid, block, 1) * size + safe % size).flatten().int()
++
++        def lookup(which, slots=slots, valid=valid, x=x):
++            # Preserve the physical interleaving of K/V pages when flattening.
++            if cache.stride(0) == size * 256 and cache.stride(1) == 2 * size * 256:
++                matrix = cache.transpose(0, 1).view(-1, 256)
++                offset = slots // size * (size * 2) + which * size + slots % size
++            else:
++                matrix = cache[which].view(-1, 256)
++                offset = slots
++            gathered = F.embedding(offset, matrix).view(len(x), -1, 256)
++            # A masked fallback lane may still point at an uninitialized V.
++            # Zero its value before the dot product since 0 * NaN is NaN.
++            return gathered.masked_fill(~valid.unsqueeze(-1), 0)
++
++        k = lookup(0)
++        logits = torch.bmm(x, k.transpose(1, 2)).float() * (1 / 16)
++        keep = valid.unsqueeze(1)
++        probs = logits.masked_fill(~keep, -1.0e30).softmax(-1) * keep
++        out = torch.bmm(probs.to(x.dtype), lookup(1))
++        outputs.append(out)
++    return torch.cat(outputs)
++
++
++def packed_gqa(q, cache, pages, selected, length):
++    """Read logical pages once per tile and use a 512-wide sparse weighted sum.
++
++    [Q,0] dot [K,V] equals Q dot K. With the same softmax weights, the
++    second half of sum(p * [K,V]) is exactly the independent GQA result.
++    Kernel indices refer to the compact request-local table, never global KV.
++    """
++    if not len(q):
++        return torch.empty_like(q)
++    if q.shape[1] not in (2, 4) or q.shape[-1] != 256 or q.dtype != torch.bfloat16:
++        raise ValueError("packed QSA needs TP4 or TP8 BF16 queries")
++    if selected.ndim != 2 or len(selected) != len(q) or selected.size(1) > 2051:
++        raise ValueError("invalid QSA selection")
++    if (
++        cache.ndim != 5
++        or cache.size(0) != 2
++        or cache.size(2) != 1
++        or cache.size(-1) != 256
++        or pages.ndim != 1
++    ):
++        raise ValueError("invalid Qwen4 KV layout or page table")
++    if length == 0 or cache.size(1) < 2 or selected.size(1) == 0:
++        return torch.zeros_like(q)
++    size = cache.size(3)
++    count = (length + size - 1) // size
++    if not 0 < count <= pages.numel() or length > 65536:
++        raise ValueError("QSA page table is incomplete or too long")
++    table = pages[:count]
++    live = (table > 0) & (table < cache.size(1))
++    safe = torch.where(live, table, 1).long()
++    blocks = cache.transpose(0, 1).index_select(0, safe)
++    kv = blocks.transpose(1, 3).reshape(-1, 512)
++    ids = selected.int()
++    valid = (ids >= 0) & (ids < length)
++    good_page = live.index_select(
++        0, (ids.clamp(0, length - 1).flatten() // size).long()
++    )
++    valid = valid & good_page.view_as(ids)
++    indices = torch.where(valid, ids, -1)
++    idx = ids.new_full((len(q), 2176), -1)
++    idx[:, : ids.size(1)].copy_(indices)
++    query = torch.cat((q, torch.zeros_like(q)), dim=-1)
++    out, _ = torch.dlc_sparse_attention_kv_cache(query, kv, idx, 1 / 16, 512)
++    # A softmax with no live positions may produce NaNs. No output is
++    # committed for padding queries; return exactly zero for such rows.
++    active = valid.any(dim=-1).reshape(-1, 1, 1)
++    return torch.where(active, out[..., 256:].contiguous(), 0)
+diff --git a/vllm_cl/qwen4/text.py b/vllm_cl/qwen4/text.py
+new file mode 100644
+index 00000000..48ba2a69
+--- /dev/null
++++ b/vllm_cl/qwen4/text.py
+@@ -0,0 +1,376 @@
++# SPDX-License-Identifier: Apache-2.0
++"""DLC Qwen4 decoder. Keep request state local to the V1 runner."""
++
++import os
++import re
++from dataclasses import dataclass, replace
++
++import torch
++from torch import nn
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
++from vllm.model_executor.layers.logits_processor import LogitsProcessor
++from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
++    QwenGatedDeltaNetAttention,
++)
++from vllm.model_executor.layers.vocab_parallel_embedding import (
++    ParallelLMHead,
++    VocabParallelEmbedding,
++)
++from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
++from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
++from vllm.model_executor.models.utils import (
++    AutoWeightsLoader,
++    make_empty_intermediate_tensors_factory,
++    maybe_prefix,
++)
++from vllm.models.qwen4_exp.common.hyperconnection import (
++    GatedResidual,
++    HyperConnectionConfig,
++)
++
++from .ple import BUFFERS, PARTS, PLE
++from .prefix import PrefixStore
++from .qsa import QSA
++
++
++@dataclass
++class Segment:
++    begin: int
++    end: int
++    start: int
++    tokens: torch.Tensor
++    state: dict
++    plan: tuple | None = None
++
++    @property
++    def n(self):
++        return self.end - self.begin
++
++
++def hf_router_selection(module, inputs, result):
++    """Diagnostic CPU selector to reproduce the Transformers top-k tie policy."""
++    logits = result[0] if isinstance(result, tuple) else result
++    cpu = logits.cpu()
++    chosen = cpu.float().softmax(-1).topk(8, -1).indices
++    filtered = torch.full_like(cpu, -1e4).scatter_(1, chosen, cpu.gather(1, chosen))
++    masked = filtered.to(logits.device)
++    return (masked, *result[1:]) if isinstance(result, tuple) else masked
++
++
++def gdn_single_rows(layer, hidden, batch):
++    """Run packed prefill as disjoint recurrent streams on the same state pages."""
++    from vllm.forward_context import get_forward_context
++
++    layers = get_forward_context().attn_metadata
++    if layers is None or len(batch) == 1:
++        return layer(hidden_states=hidden)
++    meta = layers[layer.prefix]
++    if not meta.num_prefills:
++        return layer(hidden_states=hidden)
++    out = []
++    try:
++        for i, row in enumerate(batch):
++            n = row.n
++            bounds = torch.tensor([0, n], dtype=torch.int32, device="cpu").to(
++                hidden.device
++            )
++            idx = meta.non_spec_state_indices_tensor[i : i + 1].clone()
++            previous = torch.tensor([row.start > 0], dtype=torch.bool, device="cpu").to(
++                hidden.device
++            )
++            decode = i < meta.num_decodes
++            layers[layer.prefix] = replace(
++                meta,
++                num_prefills=int(not decode),
++                num_decodes=int(decode),
++                num_prefill_tokens=0 if decode else n,
++                num_decode_tokens=n if decode else 0,
++                num_actual_tokens=n,
++                has_initial_state=previous,
++                non_spec_query_start_loc=bounds,
++                non_spec_state_indices_tensor=idx,
++                prefill_state_indices=idx,
++                prefill_query_start_loc=bounds,
++                prefill_has_initial_state=previous,
++                chunk_indices=None,
++                chunk_offsets=None,
++            )
++            out.append(layer(hidden_states=hidden[row.begin : row.end].clone()))
++    finally:
++        layers[layer.prefix] = meta
++    return torch.cat(out)
++
++
++class Decoder(nn.Module):
++    def __init__(self, cfg, i, prefix, hc, draft=False):
++        super().__init__()
++        c = cfg.model_config.hf_text_config
++        self.ple = None
++        self.split_gdn = os.environ.get("QWEN4_SPLIT_GDN") == "1"
++        if not draft and i + 1 in c.ple_layer_ids:
++            self.ple = PLE(
++                c,
++                get_tensor_model_parallel_rank(),
++                get_tensor_model_parallel_world_size(),
++            )
++        if not draft and c.layer_types[i] == "linear_attention":
++            self.linear_attn = QwenGatedDeltaNetAttention(
++                c,
++                vllm_config=cfg,
++                prefix=f"{prefix}.linear_attn",
++                gqa_interleaved_layout=False,
++            )
++        else:
++            self.self_attn = QSA(c, cfg, i, f"{prefix}.self_attn")
++        self.mlp = Qwen3NextSparseMoeBlock(cfg, prefix=f"{prefix}.mlp")
++        if os.environ.get("QWEN4_HF_ROUTER") == "1":
++            self.mlp.gate.register_forward_hook(hf_router_selection)
++        self.attn_hyper_connection = GatedResidual(hc)
++        self.mlp_hyper_connection = GatedResidual(hc)
++
++    def forward(self, x, positions, batch):
++        if self.ple is not None:
++            x = self.ple(x, batch)
++        y, residual = self.attn_hyper_connection.mix(x)
++        if hasattr(self, "linear_attn"):
++            y = (
++                gdn_single_rows(self.linear_attn, y, batch)
++                if self.split_gdn
++                else self.linear_attn(hidden_states=y)
++            )
++        else:
++            y = self.self_attn(positions, y, batch)
++        x = self.attn_hyper_connection.combine(y, residual)
++        y, residual = self.mlp_hyper_connection.mix(x)
++        if any(r.start and 1 < r.n <= r.state.get("depth", 0) + 1 for r in batch):
++            from .rollback import verified_experts
++
++            z = verified_experts(self.mlp, y, batch)
++        else:
++            z = self.mlp(y)
++        return self.mlp_hyper_connection.combine(z, residual)
++
++
++class Text(nn.Module):
++    hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper
++
++    def __init__(self, cfg, prefix):
++        super().__init__()
++        c = self.config = cfg.model_config.hf_text_config
++        self.embed_tokens = VocabParallelEmbedding(c.vocab_size, c.hidden_size)
++        hc = HyperConnectionConfig(
++            hc_count=c.hc_count,
++            hidden_size=c.hidden_size,
++            hc_lowrank=c.hc_lowrank,
++            rms_norm_eps=c.rms_norm_eps,
++            hc_per_branch_norm=True,
++        )
++        self.layers = nn.ModuleList(
++            [
++                Decoder(cfg, i, f"{prefix}.layers.{i}", hc)
++                for i in range(c.num_hidden_layers)
++            ]
++        )
++        self.hyper_connection_mixer = GatedResidual(hc, use_combine=False)
++        self.is_fused_shared_expert_enabled = False
++        self.requests = {}
++        self.graph_buffers = {}
++        self.active_graph = None
++        self.depth = (
++            cfg.speculative_config.num_speculative_tokens
++            if cfg.speculative_config
++            else 0
++        )
++        self.feedback = None
++        self.async_ids = cfg.scheduler_config.async_scheduling
++        self.prefixes = PrefixStore(
++            i for i, layer in enumerate(self.layers) if hasattr(layer, "self_attn")
++        )
++
++    def embed_input_ids(self, input_ids):
++        return self.embed_tokens(input_ids)
++
++    def forward(
++        self,
++        input_ids,
++        positions,
++        intermediate_tensors=None,
++        inputs_embeds=None,
++        segments=None,
++    ):
++        x = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
++        # DLC repeat(1, 4) corrupts rows of long BF16 embeddings.
++        x = torch.cat((x, x, x, x), dim=-1)
++        if self.active_graph is not None:
++            batch = [Segment(0, len(x), 0, None, {"graph": self.active_graph})]
++        elif segments is None:
++            batch = [
++                Segment(
++                    0,
++                    len(x),
++                    0,
++                    torch.zeros(len(x), dtype=torch.long, device="cpu"),
++                    {},
++                )
++            ]
++        else:
++            batch = []
++            active_ids = (
++                input_ids.detach().to("cpu", dtype=torch.long)
++                if self.async_ids
++                else None
++            )
++            for req, begin, end, start, ids, plan in segments:
++                if begin == end:
++                    continue
++                state = {} if start == 0 else self.requests.get(req, {})
++                if self.depth:
++                    from .rollback import rewind
++
++                    rewind(state, start, self.depth)
++                    state["depth"] = self.depth
++                if plan is not None and state.get("length", 0) != start:
++                    state = self.prefixes.restore(plan, start, x.device)
++                if state.get("length", 0) != start:
++                    raise ValueError(f"Qwen4 state mismatch at position {start}")
++                if active_ids is not None:
++                    previous = state.get("previous_tokens", active_ids[:0])
++                    if len(previous) != min(2, start):
++                        raise ValueError("missing asynchronous PLE token history")
++                    ids = torch.cat((previous, active_ids[begin:end]))
++                    state["previous_tokens"] = ids[-2:].clone()
++                state["length"] = start + end - begin
++                self.requests[req] = state
++                batch.append(Segment(begin, end, start, ids, state, plan))
++            if sum(r.n for r in batch) != len(x):
++                raise ValueError("Qwen4 eager requires a compact batch")
++        for layer in self.layers:
++            x = layer(x, positions, batch)
++        if self.depth:
++            self.feedback = x
++        out = self.hyper_connection_mixer.mix(x)[0]
++        for row in batch:
++            if row.plan is not None:
++                self.prefixes.save(row)
++        return out
++
++    def load_weights(self, weights):
++        return Qwen3_5Model.load_weights(self, weights)
++
++
++def initialize(model, cfg, prefix):
++    nn.Module.__init__(model)
++    c = model.config = cfg.model_config.hf_text_config
++    if not hasattr(torch, "dlc_vllm_kpool_select_topk"):
++        raise RuntimeError("Qwen4 requires the DLC KPool selection binding")
++    if os.getenv("QWEN4_PACKED_QSA", "1") == "1" and not hasattr(
++        torch, "dlc_sparse_attention_kv_cache"
++    ):
++        raise RuntimeError("Packed QSA is unavailable. Set QWEN4_PACKED_QSA=0")
++    if cfg.model_config.max_model_len > 32768:
++        raise ValueError("Qwen4 on TYD supports at most 32768 tokens")
++    if (
++        cfg.parallel_config.data_parallel_size != 1
++        or cfg.parallel_config.enable_expert_parallel
++    ):
++        raise ValueError("Qwen4 on TYD requires DP1 without expert parallelism")
++    if cfg.model_config.enable_prompt_embeds and (
++        cfg.cache_config.enable_prefix_caching
++        or cfg.speculative_config is not None
++        or not cfg.model_config.enforce_eager
++    ):
++        raise ValueError("Qwen4 visual input needs eager without prefix reuse or MTP")
++    if cfg.scheduler_config.async_scheduling and (
++        cfg.cache_config.enable_prefix_caching or cfg.model_config.enable_prompt_embeds
++    ):
++        raise ValueError("Qwen4 async needs text input IDs without prefix reuse")
++    if cfg.scheduler_config.max_num_batched_tokens > 1024:
++        raise ValueError(
++            "Qwen4 TYD requires --max-num-batched-tokens <= 1024 for chunked prefill"
++        )
++    if (
++        cfg.model_config.dtype != torch.bfloat16
++        or cfg.parallel_config.pipeline_parallel_size != 1
++        or cfg.quant_config is not None
++    ):
++        raise ValueError("Qwen4 DLC requires PP1 and BF16 weights")
++    if (
++        cfg.cache_config.enable_prefix_caching
++        and cfg.cache_config.mamba_cache_mode != "align"
++    ):
++        raise ValueError("Qwen4 prefix reuse requires align mode")
++    if cfg.speculative_config is not None and (
++        not cfg.model_config.enforce_eager
++        or cfg.speculative_config.method != "mtp"
++        or cfg.speculative_config.num_speculative_tokens not in (1, 2, 3)
++        or cfg.cache_config.enable_prefix_caching
++        or cfg.scheduler_config.async_scheduling
++    ):
++        raise ValueError(
++            "Qwen4 speculation requires synchronous eager MTP1/2/3 without prefix reuse"
++        )
++    if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
++        raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
++    model.model = Text(cfg, maybe_prefix(prefix, "model"))
++    model.lm_head = ParallelLMHead(
++        c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
++    )
++    model.logits_processor = LogitsProcessor(c.vocab_size)
++    model.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
++        ["hidden_states"], c.hidden_size
++    )
++
++
++def load(model, weights):
++    ple = model.model.layers[1].ple
++    seen = set()
++
++    def language_weights():
++        for name, w in weights:
++            if name.startswith(("mtp.", "model.visual.")):
++                continue
++            if name in seen:
++                raise ValueError(f"Duplicate Qwen4 weight {name}")
++            seen.add(name)
++            if ".ple.ple_embedding." in name:
++                suffix = name.split(".ple.ple_embedding.")[1]
++                match = re.fullmatch(r"ngram_embedding\.shard_(\d+)\.weight", suffix)
++                if match:
++                    ple.load_shard(int(match[1]), w)
++                elif (
++                    suffix in BUFFERS
++                    and w.dtype == torch.long
++                    and w.shape == ((3,) if suffix == BUFFERS[0] else (16,))
++                ):
++                    setattr(ple, suffix, w.cpu().clone())
++                else:
++                    raise ValueError(f"Invalid Qwen4 buffer {name}")
++            else:
++                yield name, w
++
++    loaded = AutoWeightsLoader(model).load_weights(
++        language_weights(), mapper=model.hf_to_vllm_mapper
++    )
++    if (
++        len(ple.loaded) != PARTS
++        or not all(hasattr(ple, k) for k in BUFFERS)
++        or len(seen) != 1102
++    ):
++        raise ValueError(
++            f"Incomplete Qwen4 checkpoint with {len(seen)} text keys, "
++            f"{len(ple.loaded)} PLE shards"
++        )
++    loaded.add("model.layers.1.ple.packed")
++    print(
++        "Qwen4 TP load",
++        get_tensor_model_parallel_rank(),
++        len(seen),
++        len(loaded),
++        torch.dlc.memory_allocated(),
++        torch.dlc.max_memory_allocated(),
++        flush=True,
++    )
++    return loaded
+diff --git a/vllm_cl/qwen4/vision.py b/vllm_cl/qwen4/vision.py
+new file mode 100644
+index 00000000..26b32cec
+--- /dev/null
++++ b/vllm_cl/qwen4/vision.py
+@@ -0,0 +1,223 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Qwen4 patch encoder. Local, deterministic preprocessing shared by both backends."""
++
++import json
++from itertools import groupby
++from pathlib import Path
++
++import torch
++import torch.nn.functional as F
++from safetensors import safe_open
++
++
++def media_positions(kinds, image_grid=(), video_grid=()):
++    """Build T/H/W for expanded pads, including independent timestamped frames."""
++    grids = {
++        1: iter(image_grid),
++        2: iter([(1, h, w) for t, h, w in video_grid for _ in range(int(t))]),
++    }
++    positions = []
++    cursor = 0
++    for kind, group in groupby(kinds):
++        n = len(list(group))
++        if kind == 0:
++            pos = torch.arange(n, device="cpu")[None].expand(3, -1)
++        else:
++            spec = next(grids[kind], None)
++            if spec is None:
++                raise ValueError("missing Qwen4 grid")
++            t, h, w = map(int, spec)
++            if h % 2 or w % 2 or t * h * w // 4 != n:
++                raise ValueError("Qwen4 pad count does not match grid")
++            axes = [torch.arange(v, device="cpu") for v in (t, h // 2, w // 2)]
++            pos = torch.stack(torch.meshgrid(*axes, indexing="ij")).reshape(3, -1)
++        positions.append(pos + cursor)
++        cursor += int(pos.max()) + 1
++    if any(next(grid, None) is not None for grid in grids.values()):
++        raise ValueError("unmatched Qwen4 grid")
++    return torch.cat(positions, dim=1), cursor - len(kinds)
++
++
++def coordinates(height, width):
++    axes = [torch.arange(x, device="cpu") for x in (height, width)]
++    yx = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1)
++    return (
++        yx.view(height // 2, 2, width // 2, 2, 2).permute(0, 2, 1, 3, 4).reshape(-1, 2)
++    )
++
++
++class VisionEncoder:
++    def __init__(self, model, device="cpu"):
++        self.device = torch.device(device)
++        path = Path(model)
++        index = json.loads((path / "model.safetensors.index.json").read_text())[
++            "weight_map"
++        ]
++        self.weights = {}
++        for shard in set(v for k, v in index.items() if k.startswith("model.visual.")):
++            with safe_open(path / shard, framework="pt", device="cpu") as f:
++                for name in f.keys():  # noqa: SIM118 - safetensors exposes keys()
++                    if not name.startswith("model.visual."):
++                        continue
++                    w = f.get_tensor(name)
++                    if name.endswith("patch_embed.proj.weight"):
++                        w = w.flatten(1)
++                    self.weights[name.removeprefix("model.visual.")] = (
++                        w.to(self.device)
++                        if name != "model.visual.pos_embed.weight"
++                        else w
++                    )
++        if len(self.weights) != 333:
++            raise ValueError("incomplete Qwen4 vision checkpoint")
++
++    def norm(self, x, prefix):
++        return F.layer_norm(
++            x,
++            (x.shape[-1],),
++            self.weights[prefix + ".weight"],
++            self.weights[prefix + ".bias"],
++            1e-6,
++        )
++
++    def linear(self, x, prefix):
++        return F.linear(
++            x, self.weights[prefix + ".weight"], self.weights[prefix + ".bias"]
++        )
++
++    def position(self, h, w):
++        yx = coordinates(h, w)
++        grid = yx.float() * torch.tensor([47 / (h - 1), 47 / (w - 1)], device="cpu")
++        low = grid.floor().long()
++        high = (low + 1).clamp(max=47)
++        dy, dx = (grid - low).unbind(1)
++        a, b = low.unbind(1)
++        c, d = high.unbind(1)
++        idx = torch.stack((a * 48 + b, a * 48 + d, c * 48 + b, c * 48 + d), 1)
++        scale = torch.stack(
++            ((1 - dy) * (1 - dx), (1 - dy) * dx, dy * (1 - dx), dy * dx), 1
++        )
++        emb = (
++            (self.weights["pos_embed.weight"][idx] * scale.unsqueeze(2))
++            .sum(1)
++            .bfloat16()
++        )
++        inv = 10000 ** (-torch.arange(0, 36, 2, device="cpu").float() / 36)
++        angles = (yx.float().unsqueeze(-1) * inv).flatten(1)[:, None, :]
++        return [v.to(self.device) for v in (emb, angles.cos(), angles.sin())]
++
++    @torch.inference_mode()
++    def __call__(self, pixels, grid):
++        if pixels.ndim != 2 or pixels.shape[-1] != 1536:
++            raise ValueError("Qwen4 expects flattened 2x16x16 RGB patches")
++        grids = [tuple(map(int, row)) for row in grid]
++        if any(min(t, h, w) < 1 or h % 2 or w % 2 for t, h, w in grids) or sum(
++            t * h * w for t, h, w in grids
++        ) != len(pixels):
++            raise ValueError("invalid Qwen4 visual grid")
++        frames = []
++        offset = 0
++        for t, h, w in grids:
++            pos, cos, sin = self.position(h, w)
++            for _ in range(t):
++                x = pixels[offset : offset + h * w].to(
++                    self.device, dtype=torch.bfloat16
++                )
++                offset += len(x)
++                x = self.linear(x, "patch_embed.proj") + pos
++                for i in range(27):
++                    pre = f"blocks.{i}."
++                    qkv = self.linear(self.norm(x, pre + "norm1"), pre + "attn.qkv")
++                    q, k, v = qkv.reshape(len(x), 3, 16, 72).unbind(1)
++
++                    def rotate(y, cos=cos, sin=sin):
++                        a, b = y.contiguous().float().chunk(2, -1)
++                        return (
++                            torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
++                            .bfloat16()
++                            .transpose(0, 1)
++                        )
++
++                    q = rotate(q)
++                    k = rotate(k)
++                    probs = (
++                        (torch.bmm(q, k.transpose(1, 2)) * (72**-0.5))
++                        .float()
++                        .softmax(-1)
++                        .bfloat16()
++                    )
++                    attn = (
++                        torch.bmm(probs, v.transpose(0, 1))
++                        .transpose(0, 1)
++                        .reshape(len(x), 1152)
++                    )
++                    x = x + self.linear(attn, pre + "attn.proj")
++                    mid = self.linear(
++                        self.norm(x, pre + "norm2"), pre + "mlp.linear_fc1"
++                    )
++                    x = x + self.linear(
++                        F.gelu(mid, approximate="tanh"), pre + "mlp.linear_fc2"
++                    )
++                x = self.norm(x, "merger.norm").reshape(-1, 4608)
++                x = F.gelu(self.linear(x, "merger.linear_fc1"))
++                frames.append(self.linear(x, "merger.linear_fc2"))
++        return torch.cat(frames)
++
++
++def visual_prompt(inputs, features):
++    """Build an offline EmbedsPrompt and the matching sampling metadata."""
++    ids = inputs["input_ids"][0].tolist()
++    media = inputs["mm_token_type_ids"][0].ne(0).cpu()
++    if features.shape != (int(media.sum()), 2048) or not torch.isfinite(features).all():
++        raise ValueError("invalid visual features")
++    mixed = torch.zeros((len(ids), 2048), dtype=torch.bfloat16, device="cpu")
++    mixed[media] = features.cpu().bfloat16()
++    grids = {
++        k: inputs[k].tolist()
++        for k in ("image_grid_thw", "video_grid_thw")
++        if k in inputs
++    }
++    return {
++        "prompt_token_ids": ids,
++        "prompt_embeds": mixed,
++        "prompt_is_token_ids": (~media).tolist(),
++    }, {"qwen4_grids": grids}
++
++
++def axes_for_batch(requests, rows, positions):
++    """Keep scheduler offsets linear. Shift only the rotary embedding positions."""
++    axes = []
++    for req, a, b, start, _, _ in rows:
++        r = requests[req]
++        info = (getattr(r.sampling_params, "extra_args", None) or {}).get("qwen4_grids")
++        if not info:
++            axes.append(
++                torch.arange(start, start + b - a, device="cpu")[None, :].expand(3, -1)
++            )
++            continue
++        kinds = [{248056: 1, 248057: 2}.get(int(x), 0) for x in r.prompt_token_ids]
++        pos, delta = media_positions(
++            kinds, info.get("image_grid_thw", ()), info.get("video_grid_thw", ())
++        )
++        stop = start + b - a
++        prompt = pos[:, start:stop]
++        rest = (
++            torch.arange(max(start, len(kinds)), max(stop, len(kinds)), device="cpu")
++            + delta
++        )
++        axes.append(torch.cat((prompt, rest[None, :].expand(3, -1)), 1))
++    return torch.cat(axes, 1).to(positions.device)
++
++
++def rotary_cache(cache, positions):
++    if positions.ndim == 1:
++        return cache.index_select(0, positions.long())
++    if positions.shape[0] != 3:
++        raise ValueError("expected T/H/W positions")
++    t, h, w = (
++        cache.index_select(0, positions.flatten().long()).view(3, -1, 2, 32).unbind(0)
++    )
++    # The 32 frequencies are interleaved in T/H/W order (11, 11, 10).
++    together = torch.stack(
++        (t[..., 0:30:3], h[..., 1:31:3], w[..., 2:32:3]), -1
++    ).flatten(-2)
++    return torch.cat((together, t[..., 30:31], h[..., 31:32]), -1).view(-1, 64)
+diff --git a/vllm_cl/worker/dlc_model_runner.py b/vllm_cl/worker/dlc_model_runner.py
+index 49f50936..bab484d4 100644
+--- a/vllm_cl/worker/dlc_model_runner.py
++++ b/vllm_cl/worker/dlc_model_runner.py
+@@ -699,7 +699,11 @@ class DLCModelRunner(
+             elif self.speculative_config.method == "suffix":
+                 self.drafter = SuffixDecodingProposer(self.vllm_config)
+             elif self.speculative_config.use_eagle():
+-                self.drafter = EagleProposer(self.vllm_config, self.device, self)
++                proposer_type = EagleProposer
++                if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++                    from vllm_cl.qwen4.proposer import Qwen4Proposer
++                    proposer_type = Qwen4Proposer
++                self.drafter = proposer_type(self.vllm_config, self.device, self)
+                 if self.speculative_config.method == "eagle3":
+                     self.use_aux_hidden_state_outputs = (
+                         self.drafter.eagle3_use_aux_hidden_state
+@@ -1244,6 +1248,13 @@ class DLCModelRunner(
+         The SamplingMetadata is updated and copied to the GPU if there is a
+         new/resumed/paused/finished request in the batch.
+         """
++        # Qwen4 owns per-request PLE history and compressed keys outside the
++        # persistent batch. A scheduling gap must not release either state.
++        if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++            for req_id in scheduler_output.finished_req_ids:
++                self.get_model().model.requests.pop(req_id, None)
++                if self.speculative_config is not None:
++                    self.drafter.model.model.requests.pop(req_id, None)
+         # Remove finished requests from the cached states.
+         for req_id in scheduler_output.finished_req_ids:
+             self.requests.pop(req_id, None)
+@@ -1352,6 +1363,7 @@ class DLCModelRunner(
+                 req_id=req_id,
+                 prompt_token_ids=new_req_data.prompt_token_ids,
+                 prompt_embeds=new_req_data.prompt_embeds,
++                prompt_is_token_ids=new_req_data.prompt_is_token_ids,
+                 mm_features=new_req_data.mm_features,
+                 sampling_params=sampling_params,
+                 pooling_params=pooling_params,
+@@ -3540,6 +3552,28 @@ class DLCModelRunner(
+             encoder_outputs = self._execute_mm_encoder(scheduler_output)
+             model_kwargs.update({"encoder_outputs": encoder_outputs})
+ 
++        if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++            rows = []
++            for i, req_id in enumerate(self.input_batch.req_ids):
++                a, b = map(int, self.query_start_loc.np[i:i + 2])
++                start = int(self.input_batch.num_computed_tokens_cpu[i])
++                tokens = self.input_batch.token_ids_cpu[i, max(0, start - 2):start + b - a]
++                plan = None
++                if self.cache_config.enable_prefix_caching:
++                    groups = self.kv_cache_config.kv_cache_groups
++                    gid = next(j for j, group in enumerate(groups) if any(
++                        ".self_attn." in name for name in group.layer_names
++                    ))
++                    plan = (groups[gid].kv_cache_spec.block_size,
++                            self.requests[req_id].block_ids[gid],
++                            self.input_batch.token_ids_cpu[i, :start + b - a])
++                rows.append((req_id, a, b, start,
++                             torch.as_tensor(tokens, dtype=torch.long, device="cpu"), plan))
++            model_kwargs["qwen4_segments"] = rows
++            if self.enable_prompt_embeds and rows:
++                from vllm_cl.qwen4.vision import axes_for_batch
++                positions = axes_for_batch(self.requests, rows, positions)
++
+         return (
+             input_ids,
+             inputs_embeds,
+@@ -4918,6 +4952,8 @@ class DLCModelRunner(
+                 indices = torch.tensor(indices, device=self.device)
+                 hidden_states = sample_hidden_states[indices]
+ 
++            if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++                self.drafter.model.model.req_ids = list(self.input_batch.req_ids)
+             draft_token_ids = self.drafter.propose(
+                 num_speculative_tokens=num_spec_tokens_to_schedule,
+                 target_hidden_states=hidden_states,
+@@ -4936,6 +4972,8 @@ class DLCModelRunner(
+                 )
+             target_hidden_states = [h[:num_scheduled_tokens] for h in aux_hidden_states]
+ 
++            if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++                self.drafter.model.model.req_ids = list(self.input_batch.req_ids)
+             draft_token_ids = self.drafter.propose(
+                 num_speculative_tokens=num_spec_tokens_to_schedule,
+                 sampled_token_ids=sampled_token_ids,
+@@ -5067,6 +5105,8 @@ class DLCModelRunner(
+             else:
+                 mm_embed_inputs = None
+ 
++            if self.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_moe_text"):
++                self.drafter.model.model.req_ids = list(self.input_batch.req_ids)
+             draft_token_ids = self.drafter.propose(
+                 num_speculative_tokens=num_spec_tokens_to_schedule,
+                 target_token_ids=target_token_ids,
+@@ -5446,6 +5486,8 @@ class DLCModelRunner(
+             req_idx = self.input_batch.req_id_to_index[req_id]
+             offset = self.query_start_loc.np[req_idx].item()
+             prompt_hidden_states = hidden_states[offset : offset + num_logits]
++            if prompt_hidden_states.storage_offset():
++                prompt_hidden_states = prompt_hidden_states.clone()
+             logits = self.model.compute_logits(prompt_hidden_states)
+ 
+             # Get the "target" tokens for each index. For prompt at index i,
+@@ -5455,7 +5497,7 @@ class DLCModelRunner(
+ 
+             # Compute prompt logprobs.
+             logprobs = self.sampler.compute_logprobs(logits)
+-            token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
++            token_ids, logprobs, ranks, *_ = self.sampler.gather_logprobs(
+                 logprobs, num_prompt_logprobs, tgt_token_ids
+             )
+ 
