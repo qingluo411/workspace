@@ -1,6 +1,7 @@
 """Exercise the V1 scheduler and hybrid cache with a Qwen3.6 control."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -12,19 +13,23 @@ def main():
 
     load_general_plugins()
     output = Path(sys.argv[1])
+    gqa = os.getenv("Q_CONTROL") == "gqa"
     llm = LLM(
-        model="/data/models/Qwen3.6-35B-A3B",
+        model="/data/models/Qwen3-32B" if gqa else "/data/models/Qwen3.6-35B-A3B",
         dtype="bfloat16",
         tensor_parallel_size=4,
         max_model_len=4096,
-        max_num_batched_tokens=4096,
+        max_num_batched_tokens=1024,
         max_num_seqs=4,
         block_size=256,
         enable_prefix_caching=True,
-        mamba_cache_mode="align",
+        **(
+            {}
+            if gqa
+            else {"mamba_cache_mode": "align", "mamba_ssm_cache_dtype": "bfloat16"}
+        ),
         enforce_eager=True,
         trust_remote_code=True,
-        mamba_ssm_cache_dtype="bfloat16",
         async_scheduling=False,
         language_model_only=True,
         gpu_memory_utilization=0.8,

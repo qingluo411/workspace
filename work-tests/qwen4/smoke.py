@@ -92,6 +92,10 @@ def main():
         from forced_decode import run
 
         return run(model, args)
+    if os.getenv("Q_MEDIA") == "local":
+        from media import generate
+
+        return generate(model, args)
     if os.getenv("Q_MEDIA"):
         from media_replay import run
 

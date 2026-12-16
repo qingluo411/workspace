@@ -1,0 +1,55 @@
+--- a/vllm_cl/qwen4/text.py
++++ b/vllm_cl/qwen4/text.py
+@@ -309,6 +309,24 @@
+     if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
+         raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
+     model.model = Text(cfg, maybe_prefix(prefix, "model"))
++    if os.environ.get("Q_STEP_TRACE") and get_tensor_model_parallel_rank() == 0:
++        from pathlib import Path
++
++        from step_trace import capture
++
++        capture(model.model, Path(os.environ["Q_FORCED_DIR"]).parent / "steps")
++    if os.environ.get("QWEN4_TRACE_DIR") and get_tensor_model_parallel_rank() == 0:
++        from pathlib import Path
++
++        from qwen4_trace import capture
++
++        capture(model.model, Path(os.environ["QWEN4_TRACE_DIR"]))
++    if os.environ.get("QWEN4_TILES") and get_tensor_model_parallel_rank() == 0:
++        from pathlib import Path
++
++        from long_trace import capture
++
++        capture(model.model, Path(os.environ["QWEN4_TILES"]))
+     model.lm_head = ParallelLMHead(
+         c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
+     )
+--- a/vllm_cl/qwen4/qsa.py
++++ b/vllm_cl/qwen4/qsa.py
+@@ -149,4 +149,8 @@
+                             )
+                         self._reported = True
+             out = torch.cat(outputs).view(-1, self.q_size)
++        if os.environ.get("QWEN4_AUDIT"):
++            from cache_audit import audit
++
++            audit(self.idx, batch, meta, q, k, v, cache, groups, iq, out, ids)
+         return self.o_proj(out * gate.reshape(-1, self.q_size).sigmoid())[0]
+--- a/vllm_cl/worker/dlc_model_runner.py
++++ b/vllm_cl/worker/dlc_model_runner.py
+@@ -5490,6 +5490,14 @@
+                 prompt_hidden_states = prompt_hidden_states.clone()
+             logits = self.model.compute_logits(prompt_hidden_states)
+ 
++            logit_dir = os.getenv("QWEN4_LOGITS_DIR")
++            if (logit_dir and self.model_config.hf_config.model_type in
++                    ("qwen4_moe", "qwen4_moe_text") and get_tensor_model_parallel_rank() == 0):
++                keep = min(num_logits, max(0, start_idx + num_logits - (num_prompt_tokens - 33)))
++                if keep:
++                    torch.save(logits[-keep:].float().cpu().clone(),
++                               os.path.join(logit_dir, f"{req_id}_{start_idx}.pt"))
++
+             # Get the "target" tokens for each index. For prompt at index i,
+             # the token at prompt index i+1 is the "sampled" token we want
+             # to gather the logprob for.

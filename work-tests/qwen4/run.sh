@@ -38,5 +38,24 @@ if [[ -n ${Q_WHEEL:-} ]]; then
 else
   bash "$WS/work-tests/qwen4/snapshot.sh" "$run"
 fi
+if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0} != 00000 ]]; then
+  # Private copy only. Never change the source or a verified wheel in place.
+  [[ -z ${Q_WHEEL:-} ]] || { echo 'Use source mode for diagnostic overlays'; exit 2; }
+  mkdir "$run/instrumented"
+  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  cp "$WS/work-tests/qwen4/patches/diagnostics.patch" "$run/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/diagnostics.patch"
+  export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+  printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+fi
+if [[ -n ${Q_CONTROL:-} ]]; then
+  exec timeout -k 45 "${Q_TIMEOUT:-900}" "$WS/.venv/bin/python" -Bu \
+    "$WS/work-tests/qwen4/control.py" "$run/out.json" >"$run/log" 2>&1
+fi
+if [[ ${Q_MEDIA:-} == local ]]; then
+  DLC_VISIBLE_DEVICES="${cards[0]}" timeout -k 10 180 "$WS/.venv/bin/python" -Bu \
+    "$WS/work-tests/qwen4/media.py" "$run" "$@" >"$run/vision.log" 2>&1
+  set -- --length 4096 --budget 512
+fi
 if [[ ${Q_API:-0} == 1 ]]; then exec "$WS/.venv/bin/python" -Bu "$WS/work-tests/qwen4/server.py" "$run" >"$run/log" 2>&1; fi
 exec timeout -k 45 "${Q_TIMEOUT:-1200}" "$WS/.venv/bin/python" -Bu "$WS/work-tests/qwen4/smoke.py" "$run" "$@" >"$run/log" 2>&1

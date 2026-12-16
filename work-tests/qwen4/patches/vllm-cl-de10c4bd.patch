@@ -1505,10 +1505,10 @@ index 00000000..8fedc628
 +        return self._events(record, True), record
 diff --git a/vllm_cl/qwen4/qsa.py b/vllm_cl/qwen4/qsa.py
 new file mode 100644
-index 00000000..a3384690
+index 00000000..1a12661c
 --- /dev/null
 +++ b/vllm_cl/qwen4/qsa.py
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,152 @@
 +# SPDX-License-Identifier: Apache-2.0
 +import os
 +
@@ -1543,7 +1543,7 @@ index 00000000..a3384690
 +        )
 +        self.indexer = Indexer(c)
 +        self.idx = idx
-+        self.packed = os.environ.get("QWEN4_PACKED_QSA") == "1"
++        self.packed = os.environ.get("QWEN4_PACKED_QSA", "1") == "1"
 +        self.split_dense = os.environ.get("QWEN4_SPLIT_DENSE") == "1"
 +
 +    def _gqa(self, q, cache, table, ids, length):
@@ -1660,10 +1660,6 @@ index 00000000..a3384690
 +                            )
 +                        self._reported = True
 +            out = torch.cat(outputs).view(-1, self.q_size)
-+        if os.environ.get("QWEN4_AUDIT"):
-+            from cache_audit import audit
-+
-+            audit(self.idx, batch, meta, q, k, v, cache, groups, iq, out, ids)
 +        return self.o_proj(out * gate.reshape(-1, self.q_size).sigmoid())[0]
 diff --git a/vllm_cl/qwen4/rollback.py b/vllm_cl/qwen4/rollback.py
 new file mode 100644
@@ -1920,10 +1916,10 @@ index 00000000..065ac92d
 +    return torch.where(active, out[..., 256:].contiguous(), 0)
 diff --git a/vllm_cl/qwen4/text.py b/vllm_cl/qwen4/text.py
 new file mode 100644
-index 00000000..064c5811
+index 00000000..56b79787
 --- /dev/null
 +++ b/vllm_cl/qwen4/text.py
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,370 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""DLC Qwen4 decoder. Keep request state local to the V1 runner."""
 +
@@ -2184,6 +2180,25 @@ index 00000000..064c5811
 +def initialize(model, cfg, prefix):
 +    nn.Module.__init__(model)
 +    c = model.config = cfg.model_config.hf_text_config
++    if not hasattr(torch, "dlc_vllm_kpool_select_topk"):
++        raise RuntimeError("Qwen4 requires the DLC KPool selection binding")
++    if os.getenv("QWEN4_PACKED_QSA", "1") == "1" and not hasattr(
++        torch, "dlc_sparse_attention_kv_cache"
++    ):
++        raise RuntimeError("Packed QSA is unavailable. Set QWEN4_PACKED_QSA=0")
++    if cfg.model_config.max_model_len > 32768:
++        raise ValueError("Qwen4 on TYD supports at most 32768 tokens")
++    if (
++        cfg.parallel_config.data_parallel_size != 1
++        or cfg.parallel_config.enable_expert_parallel
++    ):
++        raise ValueError("Qwen4 on TYD requires DP1 without expert parallelism")
++    if cfg.model_config.enable_prompt_embeds and (
++        cfg.cache_config.enable_prefix_caching
++        or cfg.speculative_config is not None
++        or not cfg.model_config.enforce_eager
++    ):
++        raise ValueError("Qwen4 visual input needs eager without prefix reuse or MTP")
 +    if cfg.scheduler_config.async_scheduling and (
 +        cfg.cache_config.enable_prefix_caching or cfg.model_config.enable_prompt_embeds
 +    ):
@@ -2204,35 +2219,18 @@ index 00000000..064c5811
 +    ):
 +        raise ValueError("Qwen4 prefix reuse requires align mode")
 +    if cfg.speculative_config is not None and (
-+        cfg.speculative_config.method != "mtp"
++        not cfg.model_config.enforce_eager
++        or cfg.speculative_config.method != "mtp"
 +        or cfg.speculative_config.num_speculative_tokens not in (1, 2, 3)
 +        or cfg.cache_config.enable_prefix_caching
 +        or cfg.scheduler_config.async_scheduling
 +    ):
 +        raise ValueError(
-+            "Qwen4 speculation requires synchronous MTP1/2/3 without prefix reuse"
++            "Qwen4 speculation requires synchronous eager MTP1/2/3 without prefix reuse"
 +        )
 +    if cfg.cache_config.mamba_ssm_cache_dtype != "bfloat16":
 +        raise ValueError("DLC GDN requires --mamba-ssm-cache-dtype bfloat16")
 +    model.model = Text(cfg, maybe_prefix(prefix, "model"))
-+    if os.environ.get("Q_STEP_TRACE") and get_tensor_model_parallel_rank() == 0:
-+        from pathlib import Path
-+
-+        from step_trace import capture
-+
-+        capture(model.model, Path(os.environ["Q_FORCED_DIR"]).parent / "steps")
-+    if os.environ.get("QWEN4_TRACE_DIR") and get_tensor_model_parallel_rank() == 0:
-+        from pathlib import Path
-+
-+        from qwen4_trace import capture
-+
-+        capture(model.model, Path(os.environ["QWEN4_TRACE_DIR"]))
-+    if os.environ.get("QWEN4_TILES") and get_tensor_model_parallel_rank() == 0:
-+        from pathlib import Path
-+
-+        from long_trace import capture
-+
-+        capture(model.model, Path(os.environ["QWEN4_TILES"]))
 +    model.lm_head = ParallelLMHead(
 +        c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
 +    )
@@ -2522,7 +2520,7 @@ index 00000000..26b32cec
 +    ).flatten(-2)
 +    return torch.cat((together, t[..., 30:31], h[..., 31:32]), -1).view(-1, 64)
 diff --git a/vllm_cl/worker/dlc_model_runner.py b/vllm_cl/worker/dlc_model_runner.py
-index 49f50936..40836e0d 100644
+index 49f50936..bab484d4 100644
 --- a/vllm_cl/worker/dlc_model_runner.py
 +++ b/vllm_cl/worker/dlc_model_runner.py
 @@ -699,7 +699,11 @@ class DLCModelRunner(
@@ -2616,24 +2614,16 @@ index 49f50936..40836e0d 100644
              draft_token_ids = self.drafter.propose(
                  num_speculative_tokens=num_spec_tokens_to_schedule,
                  target_token_ids=target_token_ids,
-@@ -5446,7 +5486,16 @@ class DLCModelRunner(
+@@ -5446,6 +5486,8 @@ class DLCModelRunner(
              req_idx = self.input_batch.req_id_to_index[req_id]
              offset = self.query_start_loc.np[req_idx].item()
              prompt_hidden_states = hidden_states[offset : offset + num_logits]
 +            if prompt_hidden_states.storage_offset():
 +                prompt_hidden_states = prompt_hidden_states.clone()
              logits = self.model.compute_logits(prompt_hidden_states)
-+            logit_dir = os.getenv("QWEN4_LOGITS_DIR")
-+            if (logit_dir and self.model_config.hf_config.model_type in
-+                    ("qwen4_moe", "qwen4_moe_text") and get_tensor_model_parallel_rank() == 0):
-+                keep = min(num_logits, max(0, start_idx + num_logits - (num_prompt_tokens - 33)))
-+                if keep:
-+                    torch.save(logits[-keep:].float().cpu().clone(),
-+                               os.path.join(logit_dir, f"{req_id}_{start_idx}.pt"))
  
              # Get the "target" tokens for each index. For prompt at index i,
-             # the token at prompt index i+1 is the "sampled" token we want
-@@ -5455,7 +5504,7 @@ class DLCModelRunner(
+@@ -5455,7 +5497,7 @@ class DLCModelRunner(
  
              # Compute prompt logprobs.
              logprobs = self.sampler.compute_logprobs(logits)
