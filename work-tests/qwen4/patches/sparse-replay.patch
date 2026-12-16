@@ -1,0 +1,60 @@
+--- a/vllm_cl/qwen4/graph.py
++++ b/vllm_cl/qwen4/graph.py
+@@ -8,6 +8,7 @@
+ 
+ from .ple import ngram_ids
+ from .sparse import append_groups
++from .sparse_replay import SparseReplay
+ 
+ 
+ class DecodeBuffers:
+@@ -24,6 +25,7 @@
+         }
+         self.cs = torch.zeros(n, 64, device=device, dtype=torch.bfloat16)
+         self.replays = 0
++        self.sparse = SparseReplay(tuple(self.raw), n, device)
+ 
+     def prepare(self, model, rows, input_ids):
+         p = model.layers[1].ple
+@@ -62,6 +64,7 @@
+         self.index.copy_((safe // 2).int())
+         self.owned.copy_(owned[:, None].bfloat16())
+         self.odd.copy_((safe % 2).bool()[:, None])
++        self.sparse.prepare(rows, states)
+         return states
+ 
+     def embedding(self, p):
+@@ -122,7 +125,10 @@
+     if (
+         ids is None
+         or model.depth
+-        or (rows and any(b - a != 1 or start >= 2051 for _, a, b, start, _, _ in rows))
++        or (rows and (
++            any(b - a != 1 or start >= 4096 or plan is not None for _, a, b, start, _, plan in rows)
++            or all(start < 2051 for _, _, _, start, _, _ in rows)
++        ))
+     ):
+         if rows and os.getenv("QWEN4_GRAPH_STATS") == "1":
+             from vllm.distributed import get_tensor_model_parallel_rank
+@@ -150,4 +156,8 @@
+         if buffers.replays != previous + 1:
+             raise RuntimeError("Qwen4 expected one captured decode replay")
+         buffers.commit(model, rows, states)
++        if os.getenv("QWEN4_GRAPH_STATS") == "1":
++            from vllm.distributed import get_tensor_model_parallel_rank
++            if get_tensor_model_parallel_rank() == 0:
++                print("Qwen4 sparse graph live", [r[3] + 1 for r in rows], flush=True)
+     return result
+--- a/vllm_cl/qwen4/qsa.py
++++ b/vllm_cl/qwen4/qsa.py
+@@ -59,7 +59,9 @@
+             graph.raw[self.idx].copy_(ik)
+             if self.idx == 3:
+                 graph.cs.copy_(cs)
+-            out = self.attn(q, k, v.contiguous())
++            out = graph.sparse.attend(
++                self, meta, layer, cache, q, k, v, iq, ik, cs
++            )
+             return self.o_proj(out * gate.reshape(-1, self.q_size).sigmoid())[0]
+         ids = None
+         groups = []

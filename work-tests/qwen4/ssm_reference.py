@@ -1,4 +1,4 @@
-"""HF-only ablations. Round recurrent state at the API boundary, never inside a kernel."""
+"""HF-only ablations for recurrent state, expert ties and TP partial sums."""
 
 import argparse
 import json
@@ -10,8 +10,20 @@ import torch
 from official import load
 
 
+def split_projection(module, args, result):
+    """BF16 partial results and ordered add, keeping HF inputs and other ops intact."""
+    (x,) = args
+    assert module.bias is None and x.size(-1) % 4 == 0
+    assert x.dtype == module.weight.dtype == result.dtype == torch.bfloat16
+    partial = [
+        torch.nn.functional.linear(v, w)
+        for v, w in zip(x.chunk(4, -1), module.weight.chunk(4, -1), strict=True)
+    ]
+    return partial[0] + partial[1] + partial[2] + partial[3]
+
+
 @torch.inference_mode()
-def run(root, source, round_state, stable_ties=False):
+def run(root, source, round_state, stable_ties=False, tp_projection=False):
     base = source.parent
     cuts = {}
     for index, end, length in re.findall(
@@ -21,6 +33,20 @@ def run(root, source, round_state, stable_ties=False):
         cuts.setdefault(int(index), []).append((int(end), int(length)))
     assert len(cuts) == 64
     model = load("/data/models/Qwen4-35B-A3B")
+    if tp_projection:
+        # Preserve the original unchunked R1 schedule to isolate just the projection.
+        assert not round_state and not stable_ties and len(model.model.layers) == 40
+        for layer in model.model.layers:
+            proj = (
+                layer.linear_attn.out_proj
+                if hasattr(layer, "linear_attn")
+                else layer.self_attn.o_proj
+            )
+            proj.register_forward_hook(split_projection)
+        print(
+            "CPU ablation: unchunked prefill, split 40 attention projections into four BF16 partials",
+            flush=True,
+        )
     if stable_ties:
 
         def prefer_low_index(module, args, result):
@@ -69,7 +95,9 @@ def run(root, source, round_state, stable_ties=False):
             and all(n == len(ids) for e, n in cuts[i])
             and sorted(set(stops)) == stops
         )
-        if not round_state and not stable_ties and len(stops) == 1:
+        if tp_projection:
+            stops = [len(ids)]
+        elif not round_state and not stable_ties and len(stops) == 1:
             # Same call sequence, checkpoint and continuation as the original R1.
             import shutil
 
@@ -120,5 +148,6 @@ if __name__ == "__main__":
     p.add_argument("source", type=Path)
     p.add_argument("--round-state", action="store_true")
     p.add_argument("--stable-ties", action="store_true")
+    p.add_argument("--tp-projection", action="store_true")
     args = p.parse_args()
-    run(args.root, args.source, args.round_state, args.stable_ties)
+    run(args.root, args.source, args.round_state, args.stable_ties, args.tp_projection)

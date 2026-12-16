@@ -90,6 +90,30 @@ if [[ -n ${Q_NATIVE_GDN:-} ]]; then
   printf 'PYTHONPATH=%s\nCUSTOM_KERNEL_PATH=%s\nLD_LIBRARY_PATH=%s\n' "$PYTHONPATH" "$CUSTOM_KERNEL_PATH" "$LD_LIBRARY_PATH" >> "$run/env"
   sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,precision}.py "$run/fp32-gdn.patch" > "$run/overlay.sha256"
 fi
+if [[ ${Q_FULL_PROJECTION:-0} == 1 ]]; then
+  [[ -z ${Q_WHEEL:-} && ${Q_MTP_STEP:-0} == 0 ]] || { echo 'Use source without MTP to test replicated projections'; exit 2; }
+  if [[ ! -d $run/instrumented ]]; then
+    mkdir "$run/instrumented"
+    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+    printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+  fi
+  cp "$WS/work-tests/qwen4/patches/full-projection.patch" "$run/"
+  cp "$WS/work-tests/qwen4/full_projection.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/full-projection.patch"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,full_projection}.py "$run/full-projection.patch" > "$run/projection.sha256"
+fi
+if [[ ${Q_SPARSE_REPLAY:-0} == 1 ]]; then
+  [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented && ${Q_GRAPH:-0} == 1 && -z ${Q_ASYNC:-} && -z ${Q_MTP:-} && ${#cards[@]} == 4 ]] || { echo 'Sparse replay probe requires synchronous TP4 graph source only'; exit 2; }
+  mkdir "$run/instrumented"
+  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+  printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+  cp "$WS/work-tests/qwen4/patches/sparse-replay.patch" "$run/"
+  cp "$WS/work-tests/qwen4/sparse_replay.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/sparse-replay.patch"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{graph,qsa,sparse_replay}.py "$run/sparse-replay.patch" > "$run/sparse-replay.sha256"
+fi
 if [[ ${Q_HBM:-0} == 1 ]]; then
   # This shell execs the service or timeout process, preserving PID and start time.
   "$WS/.venv/bin/python" -B "$WS/work-tests/qwen4/memory_samples.py" "$run" "$$" \
