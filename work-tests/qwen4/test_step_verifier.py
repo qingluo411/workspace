@@ -149,3 +149,46 @@ def test_preemption_schedule(length, generated):
         + ([length % 508] if length % 508 else [])
         + [1] * generated
     )
+
+
+@pytest.mark.parametrize("length", [1, 508, 509, 512, 1024, 2052, 3968])
+@pytest.mark.parametrize("budget", [508, 509, 510, 511, 512])
+def test_fixed_cap_with_or_without_neighbors(length, budget):
+    from replay_scheduler import BoundedReplayScheduler
+
+    scheduler = object.__new__(BoundedReplayScheduler)
+    scheduler.num_spec_tokens = scheduler.num_prefill_lookahead = 0
+    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=508)
+    request = SimpleNamespace(num_prompt_tokens=length, num_tokens=length + 5)
+    actual = []
+    offset = 0
+    while offset < request.num_tokens:
+        quota = min(request.num_tokens - offset, budget)
+        count = scheduler._reserve_prefill_lookahead(request, offset, quota)
+        assert 0 < count <= quota
+        actual.append(count)
+        offset += count
+    assert (
+        actual
+        == [508] * (length // 508) + ([length % 508] if length % 508 else []) + [1] * 5
+    )
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("dim_first", [True, False])
+def test_preserve_padded_physical_pitch(width, dim_first):
+    layers, meta, _, _ = fixture(width, dim_first)
+    conv = torch.empty_strided((10, 6, 16), (1024, 16, 1)).normal_()
+    ssm = torch.empty_strided((10, 4, 8, 8), (1024, 64, 8, 1)).normal_()
+    history = conv.transpose(1, 2) if dim_first else conv
+    layers[0].linear_attn.kv_cache = (history, ssm)
+    buf = working_pages(layers, meta, width, 2, dim_first)
+    _, _, (new_conv, new_ssm), _, current, _ = buf[0]
+    assert new_conv.stride() == history.stride()
+    assert new_ssm.stride() == ssm.stride()
+    assert torch.equal(new_ssm[2], ssm[8])
+    assert torch.equal(current[2], conv[8, :3])
+    new_ssm[2].fill_(3)
+    current[2].fill_(7)
+    publish(buf, 0)
+    assert (ssm[8] == 3).all() and (conv[8, :3] == 7).all()

@@ -56,3 +56,49 @@ def test_fixed_batch_and_shape_differences():
         "repeat_wrong": 1,
     }
     assert all(d["step"] == 1 for d in result["differences"])
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_http_stability_checks_prompt_and_generation(tmp_path, corrupt):
+    import json
+
+    from batch_stability import run_http
+
+    cases = tmp_path / "R1-retrieval"
+    cases.mkdir()
+    (cases / "cases.json").write_text(json.dumps([{}, {"ids": list(range(3968))}]))
+    run = tmp_path / "http"
+    run.mkdir()
+
+    def complete(endpoint, payload):
+        assert endpoint == "/v1/completions" and payload["return_token_ids"]
+        assert payload["temperature"] == 0 and payload["ignore_eos"]
+        seq = payload["prompt"]
+        return {
+            "usage": {"completion_tokens": 8},
+            "choices": [
+                {
+                    "prompt_token_ids": seq[1:] if corrupt else seq,
+                    "token_ids": [len(seq)] * payload["max_tokens"],
+                    "finish_reason": "length",
+                }
+            ],
+        }
+
+    if corrupt:
+        with pytest.raises(AssertionError):
+            run_http(run, complete)
+        assert not (run / "batch-stability.json").exists()
+        return
+    run_http(run, complete)
+    rows = [
+        json.loads(s) for s in (run / "batch-stability.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == 22 and sum(len(r[1]) for r in rows) == 61
+    assert all(
+        [int(n) for n in names] == [r["ids"][0] for r in values]
+        for _, names, values in rows
+    )
+    result = json.loads((run / "batch-stability.json").read_text())
+    assert result["counts"] == {"single": 54, "repeat": 36}
+    assert result["differences"] == []

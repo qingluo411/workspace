@@ -1,6 +1,14 @@
 --- a/vllm_cl/qwen4/step_verifier.py
 +++ b/vllm_cl/qwen4/step_verifier.py
-@@ -143,6 +143,16 @@
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ """Experimental V1 verifier. Use normal one-token target calls on a uniform batch."""
+ 
++import os
+ from dataclasses import replace
+ 
+ import torch
+@@ -123,6 +124,16 @@
          non_spec_query_start_loc=bounds,
          non_spec_state_indices_tensor=bounds[1:].clone(),
      )
@@ -17,11 +25,11 @@
      hidden = []
      feedback = []
      try:
-@@ -181,13 +191,44 @@
+@@ -161,13 +172,44 @@
              ctx.moe_layer_index = index
              ctx.attn_metadata = {name: unique[id(m)] for name, m in meta.items()}
              ctx.slot_mapping = {name: column(s) for name, s in slots.items()}
--            hidden.append(run_column(model, column(ids), column(positions), step_rows))
+-            hidden.append(model(column(ids), column(positions), segments=step_rows))
 +            step_ids, step_positions = column(ids), column(positions)
 +            if audit:
 +                index_cpu = [r[1] + j for r in rows]
@@ -49,7 +57,7 @@
 +                    bounds=bounds.cpu().tolist(),
 +                    indices=compact.non_spec_state_indices_tensor.cpu().tolist(),
 +                )
-+            hidden.append(run_column(model, step_ids, step_positions, step_rows))
++            hidden.append(model(step_ids, step_positions, segments=step_rows))
 +            if audit:
 +                audit.record("hidden", hidden[-1])
              feedback.append(model.feedback)
@@ -63,7 +71,7 @@
          ctx.attn_metadata, ctx.slot_mapping = meta, slots
          for gdn, original, *_ in buffers:
              gdn.kv_cache = original
-@@ -195,4 +236,14 @@
+@@ -175,4 +217,14 @@
      if not getattr(model, "_verified_step", False):
          print("Qwen4 sequential MTP verification", batch, width, flush=True)
          model._verified_step = True

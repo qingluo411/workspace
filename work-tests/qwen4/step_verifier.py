@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental V1 verifier. Use normal one-token target calls on a uniform batch."""
 
-import os
 from dataclasses import replace
 
 import torch
@@ -53,22 +52,20 @@ def working_pages(layers, metadata, width, batch, dim_first):
         original = gdn.kv_cache
         conv, ssm = original
         history = conv.transpose(1, 2) if dim_first else conv
-        if os.getenv("Q_MTP_STEP_PITCH") == "1":
-            current = torch.empty_strided(
-                (batch + 1, 3, history.shape[-1]),
-                history.stride(),
-                device=history.device,
-                dtype=history.dtype,
-            ).zero_()
-            state = torch.empty_strided(
-                (batch + 1, *ssm.shape[1:]),
-                ssm.stride(),
-                device=ssm.device,
-                dtype=ssm.dtype,
-            ).zero_()
-        else:
-            current = history.new_zeros((batch + 1, 3, history.shape[-1]))
-            state = ssm.new_zeros((batch + 1, *ssm.shape[1:]))
+        # DLC addresses subsequent rows using the padded cache page pitch.
+        # Compact storage produced non-finite states from the second row on.
+        current = torch.empty_strided(
+            (batch + 1, 3, history.shape[-1]),
+            history.stride(),
+            device=history.device,
+            dtype=history.dtype,
+        ).zero_()
+        state = torch.empty_strided(
+            (batch + 1, *ssm.shape[1:]),
+            ssm.stride(),
+            device=ssm.device,
+            dtype=ssm.dtype,
+        ).zero_()
         for i, (row, count) in enumerate(zip(pages, accepted, strict=True), start=1):
             col = count - 1
             if (
@@ -93,23 +90,6 @@ def publish(buffers, step):
             else:
                 history[row[0], step + 2].copy_(current[i, -1])
             ssm[row[step]].copy_(state[i])
-
-
-def run_column(model, ids, positions, step_rows):
-    if len(step_rows) <= 1 or os.getenv("Q_MTP_STEP_SERIAL") != "1":
-        return model(ids, positions, segments=step_rows)
-    from .batch import single_request
-
-    feedback = []
-
-    def target(*args, **kwargs):
-        out = model(*args, **kwargs)
-        feedback.append(model.feedback)
-        return out
-
-    out = single_request(target, ids, positions, step_rows)
-    model.feedback = torch.cat(feedback)
-    return out
 
 
 def verify(model, ids, positions, rows):
@@ -181,7 +161,7 @@ def verify(model, ids, positions, rows):
             ctx.moe_layer_index = index
             ctx.attn_metadata = {name: unique[id(m)] for name, m in meta.items()}
             ctx.slot_mapping = {name: column(s) for name, s in slots.items()}
-            hidden.append(run_column(model, column(ids), column(positions), step_rows))
+            hidden.append(model(column(ids), column(positions), segments=step_rows))
             feedback.append(model.feedback)
             publish(buffers, j)
     except Exception:

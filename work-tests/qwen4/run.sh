@@ -124,14 +124,15 @@ if [[ ${Q_SPARSE_REPLAY:-0} == 1 ]]; then
   sha256sum "$run/instrumented/vllm_cl/qwen4/"{graph,qsa,sparse_replay}.py "$run/sparse-replay.patch" > "$run/sparse-replay.sha256"
 fi
 if [[ ${Q_STRICT_ROWS:-0} == 1 ]]; then
-  [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented && ${Q_REPLAY_SCHEDULER:-0} == 1 && -z ${Q_GRAPH:-} && -z ${Q_API:-} ]] || { echo 'Use the isolated replay schedule in eager source mode'; exit 2; }
+  [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented && ${Q_REPLAY_SCHEDULER:-0} == 1 && -z ${Q_GRAPH:-} && -z ${Q_MTP:-} && -z ${Q_MEDIA:-} && -z ${Q_ASYNC:-} ]] || { echo 'Use the isolated replay schedule in eager source mode'; exit 2; }
   mkdir "$run/instrumented"
   cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
   printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
   cp "$WS/work-tests/qwen4/patches/strict-rows.patch" "$run/"
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/strict-rows.patch"
-  sha256sum "$run/instrumented/vllm_cl/qwen4/"{model,batch}.py "$run/strict-rows.patch" > "$run/strict-rows.sha256"
+  cp "$WS/work-tests/qwen4/replay_scheduler.py" "$run/instrumented/"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{model,batch}.py "$run/strict-rows.patch" "$run/instrumented/replay_scheduler.py" > "$run/strict-rows.sha256"
 fi
 if [[ ${Q_HBM:-0} == 1 ]]; then
   # This shell execs the service or timeout process, preserving PID and start time.

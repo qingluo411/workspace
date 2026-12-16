@@ -64,7 +64,9 @@ def main():
         max_num_seqs=args.max_seqs,
         **(
             {
-                "scheduler_cls": "replay_scheduler.ReplayScheduler"
+                "scheduler_cls": "replay_scheduler.BoundedReplayScheduler"
+                if os.getenv("Q_STRICT_ROWS") == "1"
+                else "replay_scheduler.ReplayScheduler"
                 if replay_schedule
                 else "vllm_cl.qwen4.scheduler.Qwen4Scheduler",
                 "long_prefill_token_threshold": args.budget - args.max_seqs

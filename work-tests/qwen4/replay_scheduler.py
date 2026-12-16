@@ -14,3 +14,15 @@ class ReplayScheduler(Qwen4Scheduler):
         # replayed one at a time, including the first after the prompt boundary.
         remaining = request.num_prompt_tokens - num_computed_tokens
         return min(allowed, max(1, remaining))
+
+
+class BoundedReplayScheduler(ReplayScheduler):
+    """Keep the same chunk cap even when the request is the only one left."""
+
+    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+        cap = self.scheduler_config.long_prefill_token_threshold
+        if cap < 1:
+            raise ValueError("Strict Qwen4 replay needs a positive prefill cap")
+        return super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, min(cap, num_new_tokens)
+        )

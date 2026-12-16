@@ -220,6 +220,17 @@ def main():
         "--kernel-config",
         '{"enable_jit_warmup":false}',
     ]
+    if os.environ.get("Q_STRICT_ROWS") == "1":
+        if os.getenv("Q_REPLAY_SCHEDULER") != "1" or os.getenv("Q_GRAPH"):
+            raise ValueError("Strict HTTP requires the eager bounded replay schedule")
+        args.extend(
+            [
+                "--scheduler-cls",
+                "replay_scheduler.BoundedReplayScheduler",
+                "--long-prefill-token-threshold",
+                "508",
+            ]
+        )
     if os.environ.get("Q_GRAPH") == "1":
         args.remove("--enforce-eager")
         args.extend(
@@ -255,6 +266,11 @@ def main():
             from runtime import snapshot
 
             snapshot(root, proc.pid)
+            if os.environ.get("Q_STABILITY") == "1":
+                from batch_stability import run_http
+
+                run_http(root, post)
+                return
             if not os.environ.get("Q_ONLY_BENCH"):
                 exercise()
             if os.environ.get("Q_PROTOCOL") == "1":
