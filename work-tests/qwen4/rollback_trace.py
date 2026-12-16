@@ -17,6 +17,21 @@ def install(wrapper, root):
     model = wrapper.model
     depth = model.depth
     current = {}
+    traces = []
+    if os.getenv("Q_ROLLBACK_LAYERS") == "1":
+        from margin_trace import instrument
+
+        instrument(model, traces)
+
+        def write_layers(module, args, result):
+            if traces:
+                torch.save(
+                    [r for r, _ in traces],
+                    root / f"{current['name']}-tp{rank}-layers.pt",
+                )
+                traces.clear()
+
+        model.register_forward_hook(write_layers)
     old_logits = wrapper.compute_logits
     old_propose = Qwen4Proposer.propose
 
@@ -41,6 +56,8 @@ def install(wrapper, root):
                 current["proposal"] = current["forced"]
         if not current:
             return
+        if row.start == current["n"] and os.getenv("Q_ROLLBACK_LAYERS") == "1":
+            traces.extend(({}, i) for i in range(row.n))
         if row.start == current["n"] and depth:
             current["proposal"] = [50] * depth
         if row.start not in current["watch"]:
