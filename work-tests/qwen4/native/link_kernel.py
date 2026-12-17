@@ -58,7 +58,10 @@ def inspect(path):
     return table
 
 
-def link(build, stock):
+def link(build, stock, mode="gdn"):
+    if mode not in ("fixed-moe", "gdn"):
+        raise ValueError(mode)
+    name = "qwen4_gdn128" if mode == "gdn" else "vllm_fused_moe_bf16_index_shuffle"
     entry = "dlc_src/CMakeFiles/custom_dlc_perf_lib.dir/entry_points.cpp.o"
     cmd = subprocess.check_output(
         ["ninja", "-t", "commands", entry], cwd=build, text=True
@@ -72,7 +75,7 @@ def link(build, stock):
         if line.startswith(f"build {target}: ")
     ]
     inputs = rule.split(" ||")[0].split()[3:]
-    own = {entry, "dlc_src/qwen4_gdn128_dlc.o", "dlc_src/qwen4_gdn128_xys1_dlc.o"}
+    own = {entry, f"dlc_src/{name}_dlc.o", f"dlc_src/{name}_xys1_dlc.o"}
     assert own.issubset(inputs) and len(inputs) == len(set(inputs))
     objects = [(build if obj in own else stock) / obj for obj in inputs]
     assert all(p.is_file() and p.suffix == ".o" for p in objects)
@@ -95,6 +98,27 @@ def link(build, stock):
     )
     old = inspect(Path("/usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so"))
     new = inspect(build / target)
+    if mode == "fixed-moe":
+        key = "custom_" + name
+        before = old.pop(key)
+        after = new.pop(key)
+        assert (
+            old == new
+            and before[1:] == after[1:]
+            and all(
+                a and b and a != b for a, b in zip(before[0], after[0], strict=True)
+            )
+        )
+        print(
+            "Verified",
+            len(old),
+            "other kernels and ABI unchanged",
+            key,
+            before,
+            after,
+            flush=True,
+        )
+        return
     extra = new.pop("custom_qwen4_gdn128")
     assert all(extra[0]) and new == old, "baseline kernel or ABI changed"
     print(
@@ -107,4 +131,4 @@ def link(build, stock):
 
 
 if __name__ == "__main__":
-    link(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    link(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), *sys.argv[3:])

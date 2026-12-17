@@ -11,6 +11,19 @@ if [[ -n ${Q_WHEEL:-} ]]; then
 fi
 run="$Q/runs/${1:?unique run name}"
 shift
+if [[ -n ${Q_M5_STUDY:-} ]]; then
+  [[ -z ${Q_WHEEL:-} && ${Q_FORCED:-0} == 1 && ${Q_WIDTH:-4} == 4 && -z ${Q_GRAPH:-} && -z ${Q_MTP:-} && -z ${Q_ASYNC:-} && ${Q_ROUTE_REPLAY:-0} == 0 && -z ${Q_CONTROL:-} && -z ${Q_API:-} && -z ${Q_MEDIA:-} ]] || { echo 'M5 study requires a clean TP4 synchronous forced source run'; exit 2; }
+  for arg in "$@"; do
+    case "$arg" in
+      --indices*|--cases*|--prefix*|--suite*) echo 'M5 study requires all 64 prompts in reference order'; exit 2 ;;
+    esac
+  done
+  case "$Q_M5_STUDY" in
+    candidate|trace) unset Q_M5_REF ;;
+    route|gate|scores|qsa|both|tie|cross) test -s "${Q_M5_REF:?missing reference}/plan.json" ;;
+    *) echo "Unknown study $Q_M5_STUDY"; exit 2 ;;
+  esac
+fi
 if [[ ${Q_REPLAY_SCHEDULER:-0} == 1 ]]; then export PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 if [[ ${Q_TRACE:-0} == 1 ]]; then export QWEN4_TRACE_DIR="$run/layers" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 mkdir "$run"
@@ -133,6 +146,32 @@ if [[ ${Q_STRICT_ROWS:-0} == 1 ]]; then
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/strict-rows.patch"
   cp "$WS/work-tests/qwen4/replay_scheduler.py" "$run/instrumented/"
   sha256sum "$run/instrumented/vllm_cl/qwen4/"{model,batch}.py "$run/strict-rows.patch" "$run/instrumented/replay_scheduler.py" > "$run/strict-rows.sha256"
+fi
+if [[ -n ${Q_M5_KERNEL:-} ]]; then
+  [[ -z ${Q_NATIVE_GDN:-} && -n ${Q_M5_STUDY:-} ]] || { echo 'Use one private kernel build at a time'; exit 2; }
+  export Q_M5_KERNEL=$(realpath "$Q_M5_KERNEL")
+  (cd "$Q_M5_KERNEL" && sha256sum --quiet -c SHA256SUMS && test -s sim.json && test -s sim.log && ! grep -qE 'ERROR:|FATAL:' sim.log)
+  export CUSTOM_KERNEL_PATH="$Q_M5_KERNEL/build/dlc_src"
+  export LD_LIBRARY_PATH="$CUSTOM_KERNEL_PATH:$LD_LIBRARY_PATH"
+  cp "$Q_M5_KERNEL/SHA256SUMS" "$run/m5-kernel.sha256"
+  printf 'CUSTOM_KERNEL_PATH=%s\nLD_LIBRARY_PATH=%s\n' "$CUSTOM_KERNEL_PATH" "$LD_LIBRARY_PATH" >> "$run/env"
+fi
+if [[ -n ${Q_M5_STUDY:-} ]]; then
+  [[ -z ${Q_WHEEL:-} && ${Q_FORCED:-0} == 1 && ${#cards[@]} == 4 && -z ${Q_GRAPH:-} && -z ${Q_MTP:-} && -z ${Q_ASYNC:-} ]] || { echo 'M5 study requires isolated forced TP4 synchronous eager'; exit 2; }
+  if [[ ! -d $run/instrumented ]]; then
+    mkdir "$run/instrumented"
+    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    export PYTHONPATH="$run/instrumented:$PYTHONPATH"
+    printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+  fi
+  cp "$WS/work-tests/qwen4/patches/m5-study.patch" "$run/"
+  cp "$WS/work-tests/qwen4/m5_device.py" "$run/instrumented/vllm_cl/qwen4/"
+  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/m5-study.patch"
+  sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,m5_device}.py "$run/m5-study.patch" > "$run/m5.sha256"
+  if [[ $Q_M5_STUDY == trace || ,${Q_M5_FLAGS:-}, == *,audit,* ]]; then
+    export Q_TRACE_BINDING="${Q_TRACE_BINDING:-$Q/diagnostics/qwen4_diagnostic.so}"
+    sha256sum "$Q_TRACE_BINDING" > "$run/trace-binding.sha256"
+  fi
 fi
 if [[ ${Q_HBM:-0} == 1 ]]; then
   # This shell execs the service or timeout process, preserving PID and start time.

@@ -23,6 +23,25 @@ def sha(path):
 def verify_accuracy(root):
     from score_decode import evaluate
 
+    # A reference-conditioned route can meet the numerical thresholds. Keep
+    # diagnostics in score_decode, even if the shell environment has changed.
+    if (root / "env").exists():
+        env = dict(
+            line.split("=", 1)
+            for line in (root / "env").read_text().splitlines()
+            if "=" in line
+        )
+        check(
+            not env.get("Q_M5_STUDY")
+            and env.get("Q_ROUTE_REPLAY", "0") != "1"
+            and not env.get("Q_REFERENCE_ROUTES"),
+            "M5 diagnostic runs cannot be used for acceptance",
+        )
+    check(
+        not (root / "m5-study.patch").exists()
+        and not any(root.glob("intervention-*.json")),
+        "M5 intervention evidence cannot be used for acceptance",
+    )
     expected = {f"{i}-{j:02}" for i in range(4) for j in range(16)}
     names = {p.stem for p in root.glob("?-??.pt")}
     check(names == expected, f"missing or extra T2 tensors: {sorted(names ^ expected)}")

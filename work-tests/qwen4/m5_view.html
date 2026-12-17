@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Qwen4-35B-A3B · M5 精度差异复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#162d41;font:15px/1.65 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1060px;margin:auto;padding:32px 24px 72px}section,header{background:white;border-radius:14px;margin-bottom:20px;padding:26px 30px;border:1px solid #dee6ec}
+header{background:#112e43;color:white}h1{font-size:clamp(22px,4vw,33px);line-height:1.3;margin:16px 0}h2{font-size:20px;margin:0}p{margin:8px 0 14px}small,footer,.note{color:#516679;font-size:13px}
+header p{max-width:780px;color:#d7e7f2}.banner,.tools,.legend{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:12px}
+.banner{color:#adc8d9;font:600 13px/1.5 system-ui;letter-spacing:1px}.status{background:#ffdfad;color:#663c02;border-radius:6px;padding:3px 10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(194px,1fr));gap:22px;border-top:1px solid #385466;padding-top:18px;margin-top:24px}
+.stats span{display:block;color:#d7e7f2;font-size:13px}.stats strong{font-size:32px;line-height:1.5}.stats b{color:#72d6c4}
+select,input{accent-color:#13796c}select{background:white;color:#162d41;padding:7px;border-radius:6px;border:1px solid #bfcfd9;font:inherit;max-width:100%}
+.legend{justify-content:flex-start;font-size:14px}.dot{display:inline-block;background:#b9481c;border-radius:50%;width:10px;height:10px;margin-right:6px}.teal{background:#087a70}
+svg{width:100%;height:auto;display:block;touch-action:pan-y}#cursor{width:100%;display:block;margin:8px 0}output{display:block;color:#163b52;background:#ecf3f6;border-radius:6px;padding:8px 12px}
+.scroll{overflow:auto;max-height:570px;margin-top:10px}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-size:14px}
+td,th{padding:9px 12px;border-bottom:1px solid #e4eaef}th{background:#eef3f6;position:sticky;top:0;font-weight:600;color:#476071}
+td:first-child,th:first-child{text-align:left}td small{display:block;font:12px/1.5 ui-monospace,monospace}tr:hover{background:#edf7f6}
+tr.focus{background:#e5f6f2}tr.origin{background:#fff3ea}label{display:inline-flex;gap:6px;align-items:center}footer{padding:0 6px}
+@media(max-width:640px){main{padding:10px}section,header{padding:17px 14px}.stats{gap:12px;grid-template-columns:1fr 1fr}.stats strong{font-size:24px}td,th{padding:7px 9px}}
+@media print{section,header{break-inside:avoid}body,header{background:white;color:#172f44}header p,.stats span,.stats b{color:#172f44}.scroll{max-height:none;overflow:visible}main{padding:0}.tools select,#cursor{display:none}}
+</style>
+<main>
+<header>
+<div class="banner">TYD · TP4 · BF16 &nbsp; / &nbsp; 2026-12-17 <span class="status">M5 未通过</span></div>
+<h1>Qwen4-35B-A3B 精度差异复核</h1>
+<p>同一批 64 条请求、每条 32 步。把每一层选中的 8 个专家限定为整段 CPU 参考的集合后，原有 23 个高分差全部消失。该实验读取了参考中间结果，只能用于查因。</p>
+<div class="stats">
+<div><span>首选不同的位置</span><strong>103 → <b>10</b></strong><span>主包 → 指定参考专家</span></div>
+<div><span>首选相同率</span><strong>94.97 → <b>99.51%</b></strong><span>正式门槛 ≥ 99%</span></div>
+<div><span>目标 logprob MAE</span><strong>0.0883 → <b>0.0095</b></strong><span>正式门槛 ≤ 0.05</span></div>
+</div>
+</header>
+<section>
+<div class="tools"><h2>差异怎样随层数变化</h2>
+<label>观察位置<select id="stage"><option value="out">层输出</option><option value="attn_in">注意力输入</option><option value="attn">注意力输出</option><option value="mlp_in">MoE 输入</option><option value="router">路由分数</option><option value="mlp">MoE 输出</option></select></label></div>
+<p class="note">相对整段 CPU 的逐位置相对 L2 中位数，越低越接近。每层 2,048 个评分位置。可移动滑块查看层值。</p>
+<div class="legend"><span><i class="dot"></i>原始主包</span><span><i class="dot teal"></i>指定参考专家</span></div>
+<svg id="chart" viewBox="0 0 900 255" role="img" aria-label="40 层相对 L2 中位数"></svg>
+<input type="range" min="0" max="39" step="1" id="cursor" value="39" aria-label="选中层号">
+<output id="value" aria-live="polite"></output>
+</section>
+<section>
+<div class="tools"><h2>整模对照</h2>
+<label>评分范围<select id="scope"><option value="all">完整 32 步</option><option value="short">短输入</option><option value="long">长输入</option><option value="through_stop">含首次停止</option><option value="after_stop">首次停止之后</option></select></label>
+<label>实验类型<select id="role"><option value="all">全部</option><option value="candidate">独立候选</option><option value="diagnostic">依赖参考的诊断</option></select></label>
+</div>
+<p class="note">始终保留主包对照。正式指标只看原始 32 步，不能用诊断成绩或筛选后的样本签收。</p>
+<div class="scroll"><table><thead><tr><th>改动及运行目录</th><th>用途</th><th>Top‑1</th><th>MAE</th><th>分歧 / 位置</th><th>高分差</th></tr></thead><tbody id="metrics"></tbody></table></div>
+</section>
+<section>
+<div class="tools"><h2>原始高分差位置</h2><label>筛选<select id="show"><option value="all">全部</option><option value="recover">首差层换规则可恢复集合</option><option value="before">含首次停止</option><option value="after">首次停止后</option></select></label></div>
+<p class="note">参考前两名差至少为 1，设备首选不同。首差层只看本步。换规则指在 TYD 本层分数上使用 CPU 选择，只检查能否恢复 R1 专家集合。</p>
+<div class="scroll"><table><thead><tr><th>样本与步</th><th>分差</th><th>参考 ID</th><th>设备 ID</th><th>专家首差层</th><th>层输出 L2 首超 0.02</th><th>换规则恢复</th><th>首停后</th></tr></thead><tbody id="errors"></tbody></table></div>
+</section>
+<footer>4K 固定前缀验证 · 采用 R1-T2 的原始 argmax 及目标 logprob。不同干预会改变后续计算，各组改善不能相加。</footer>
+</main>
+<script>
+"use strict"
+const data=@@DATA@@
+const el=id=>document.getElementById(id)
+const labels={base:"原始主包",route:"指定整段参考专家",prefill:"只指定预填充专家",decode:"只指定增量专家",gate:"指定参考门分数",scores:"指定门分数和专家",qsa:"指定 QSA 选组",both:"指定 QSA 和专家",split:"逐请求执行专家",norm:"门控归一化舍入",gate32:"FP32 门投影",mask:"清理无效偏移",fixed:"固定双核分界","fixed-qsa":"固定分界并指定 QSA","fixed-gate32":"固定分界和 FP32 门",split_qsa:"拆分专家并指定 QSA",tie:"只处理合法并列",cross:"只处理入选资格变化",early:"指定前 20 层专家",late:"指定后 20 层专家",past:"指定评分前的专家",scored:"指定评分位置专家",mean:"四路均值乘 0.25",conv:"卷积与 SiLU 分开",round:"组合四处舍入修正",all:"叠加完整投影和 FP32 GDN","all-ties":"组合路径加 HF 并列规则",attn:"指定专家及评分行注意力",mlp:"指定专家及评分行 MoE",branches:"指定专家和两支评分输出"}
+const roles={candidate:"独立候选",diagnostic:"参考诊断",baseline:"主包"}
+function row(body,values,cls=""){
+ const r=document.createElement("tr")
+ r.className=cls
+ for(const v of values){const cell=document.createElement("td");cell.textContent=v;r.append(cell)}
+ el(body).append(r)
+ return r
+}
+function scores(){
+ el("metrics").replaceChildren()
+ for(const run of data.runs){
+  const role=el("role").value
+  if(role!=="all"&&run.role!==role&&run.id!=="base")continue
+  const [acc,mae,high,bad,n]=run.score[el("scope").value]
+  const r=row("metrics",[labels[run.id]||run.id,roles[run.role],acc.toFixed(4)+"%",mae.toFixed(6),bad+" / "+n,high],run.id==="base"?"origin":run.id==="route"?"focus":"")
+  const small=document.createElement("small");small.textContent=run.source;r.firstChild.append(small)
+ }
+}
+function errors(){
+ el("errors").replaceChildren()
+ for(const [id,margin,cpu,tyd,first,large,fix,after] of data.high){
+  const filter=el("show").value
+  if((filter==="recover"&&!fix)||(filter==="before"&&after)||(filter==="after"&&!after))continue
+  row("errors",[id,margin,cpu,tyd,first,large,fix?"是":"否",after?"是":"否"])
+ }
+}
+function graph(){
+ const metric=el("stage").value,idx=Number(el("cursor").value)
+ const a=data.layers.base[metric],b=data.layers.audit[metric]
+ const peak=Math.max(...a,...b)*1.08
+ const x=i=>69+i*20.6,y=v=>221-v*199/peak
+ const plot=el("chart")
+ let s=""
+ for(let i=0;i<=4;i++){
+  const p=peak*i/4
+  s+=`<path d="M69 ${y(p)} H875" stroke="#dce4eb"/><text x="60" y="${y(p)+5}" font-size="14" text-anchor="end" fill="#516679">${p.toFixed(4)}</text>`
+ }
+ for(const i of [0,5,10,15,20,25,30,35,39])s+=`<text x="${x(i)}" y="244" text-anchor="middle" font-size="15" fill="#516679">${i}</text>`
+ s+=`<path d="M${x(idx)} 14 V221" stroke="#8797a0" stroke-dasharray="4"/>`
+ for(const [v,color] of [[a,"#b9481c"],[b,"#087a70"]]){
+  s+=`<polyline fill="none" stroke="${color}" stroke-width="3.5" stroke-linejoin="round" points="${v.map((p,i)=>x(i)+","+y(p)).join(" ")}"/>`
+  s+=`<circle cx="${x(idx)}" cy="${y(v[idx])}" r="6" fill="${color}" stroke="white" stroke-width="2"/>`
+ }
+ plot.innerHTML=s
+ el("value").textContent=`第 ${idx} 层　原包 ${a[idx].toFixed(6)}　指定专家 ${b[idx].toFixed(6)}`
+}
+el("chart").onpointermove=e=>{
+ const r=e.currentTarget.getBoundingClientRect()
+ el("cursor").value=Math.max(0,Math.min(39,Math.round(((e.clientX-r.left)*900/r.width-69)/20.6)))
+ graph()
+}
+el("stage").onchange=graph
+el("cursor").oninput=graph
+el("scope").onchange=scores
+el("role").onchange=scores
+el("show").onchange=errors
+graph();scores();errors()
+</script>
+</html>

@@ -1,0 +1,16 @@
+--- a/dlc_kernels/moe/vllm_fused_moe_index_shuffle_impl.hpp
++++ b/dlc_kernels/moe/vllm_fused_moe_index_shuffle_impl.hpp
+@@ -89,6 +89,13 @@
+         split_expert = i + 1;
+     }
+ 
++    // For this TYD TP4 shape, keep the FP32 partial sums on each core
++    // independent of which experts were activated by the other requests.
++    if (scatter_on_cmem && num_experts == 256 && topk == 8 &&
++        hidden_size == 2048 && intermediate_size == 128) {
++        split_expert = 128;
++    }
++
+     int num_experts_start = (device_id == 0) ? 0 : split_expert;
+     int num_experts_end = (device_id == 0) ? split_expert : num_experts;
+ 

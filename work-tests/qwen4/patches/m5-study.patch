@@ -1,0 +1,10 @@
+--- a/vllm_cl/qwen4/text.py
++++ b/vllm_cl/qwen4/text.py
+@@ -317,4 +317,7 @@
+     model.model = Text(cfg, maybe_prefix(prefix, "model"))
++    from .m5_device import install as install_m5
++
++    install_m5(model, cfg)
+     model.lm_head = ParallelLMHead(
+         c.vocab_size, c.hidden_size, prefix=maybe_prefix(prefix, "lm_head")
+     )
