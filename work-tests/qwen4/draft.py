@@ -55,6 +55,14 @@ def run(model, args):
             flush=True,
         )
 
+        if any("!!!!!" in item["text"].replace("！", "!") for item in records):
+            raise RuntimeError(f"abnormal exclamation sequence in {name}")
+        if (
+            name in ("retrieval", "reorder")
+            and "173016" not in records[int(name == "reorder")]["text"]
+        ):
+            raise RuntimeError(f"wrong retrieval answer in {name}")
+
     seq = args.inputs[0]
     measure("warm", [seq], 5)
     for i in range(3):

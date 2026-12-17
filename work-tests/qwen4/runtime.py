@@ -42,6 +42,7 @@ def snapshot(root, pid, expected=4):
                         "libcustom_dlc_perf_lib.so",
                         "libhl-thunk.so",
                         "vllm_cl_C.",
+                        "qwen4_hc.so",
                     )
                 )
             }
@@ -81,6 +82,24 @@ def snapshot(root, pid, expected=4):
                 "vllm_cl_C.",
             )
         ), libraries
+        native = (
+            os.getenv("Q_NATIVE_PERF")
+            or os.getenv("Q_NATIVE_HC")
+            or os.getenv("Q_NATIVE_MOE")
+        )
+        if native:
+            files = ["build/dlc_src/libcustom_dlc_perf_lib.so"]
+            if os.getenv("Q_NATIVE_PERF") or os.getenv("Q_NATIVE_HC"):
+                files.append("binding/qwen4_hc.so")
+            for relative in files:
+                expected_path = Path(native).resolve() / relative
+                mapped = {
+                    Path(x).resolve()
+                    for x in libraries
+                    if Path(x).name == expected_path.name
+                }
+                if mapped != {expected_path}:
+                    raise RuntimeError((worker, expected_path, mapped))
         if os.getenv("Q_WHEEL"):
             assert any(
                 str(Path(os.environ["Q_WHEEL"]).resolve()) in x and "vllm_cl_C." in x

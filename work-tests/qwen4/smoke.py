@@ -45,7 +45,7 @@ def main():
             {
                 "method": "mtp",
                 "num_speculative_tokens": int(os.environ["Q_MTP"]),
-                "disable_padded_drafter_batch": True,
+                "disable_padded_drafter_batch": os.getenv("Q_ASYNC") != "1",
             }
             if os.getenv("Q_MTP")
             else None
@@ -54,7 +54,7 @@ def main():
         logits_processors=["forced_decode:Teacher"]
         if os.getenv("Q_FORCED_DIR")
         else None,
-        enable_prompt_embeds=bool(os.getenv("Q_MEDIA")),
+        enable_prompt_embeds=bool(os.getenv("Q_MEDIA") or os.getenv("Q_MEDIA_HTTP")),
         disable_log_stats=not bool(os.getenv("Q_DRAFT") or os.getenv("Q_PREEMPT")),
         tensor_parallel_size=len(
             os.environ.get("DLC_VISIBLE_DEVICES", "0,1,2,3").split(",")
@@ -85,8 +85,11 @@ def main():
                 "compilation_config": {
                     "cudagraph_mode": "FULL_DECODE_ONLY",
                     # Match the eager shared-expert SiLU rounding in graph mode.
-                    "custom_ops": json.loads(os.getenv("Q_CUSTOM_OPS", '["all"]')),
-                    "cudagraph_capture_sizes": [1, 2, 3, 4],
+                    "custom_ops": json.loads(os.getenv("Q_CUSTOM_OPS", '["none"]')),
+                    "cudagraph_capture_sizes": [
+                        i * (1 + int(os.getenv("Q_MTP", "0")))
+                        for i in range(1, args.max_seqs + 1)
+                    ],
                 }
             }
             if os.getenv("Q_GRAPH")
@@ -102,6 +105,10 @@ def main():
     )
     cfg = model.llm_engine.vllm_config
     effective = {
+        "mtp_depth": (
+            cfg.speculative_config.num_speculative_tokens if cfg.speculative_config else 0
+        ),
+        "capture_sizes": cfg.compilation_config.cudagraph_capture_sizes,
         "async_requested": os.getenv("Q_ASYNC") == "1",
         "async_effective": bool(cfg.scheduler_config.async_scheduling),
         "enforce_eager": cfg.model_config.enforce_eager,
@@ -119,6 +126,10 @@ def main():
     print("Qwen4 ready", time.monotonic() - start, effective, flush=True)
     if effective["async_requested"] != effective["async_effective"]:
         raise RuntimeError("Qwen4 scheduling changed after platform validation")
+    if os.getenv("Q_VERIFY_RUNTIME") == "1":
+        from runtime import snapshot
+
+        snapshot(args.run, os.getpid(), expected=cfg.parallel_config.tensor_parallel_size)
     p = SamplingParams(
         temperature=0, max_tokens=args.steps, ignore_eos=True, logprobs=5
     )
@@ -140,6 +151,10 @@ def main():
         return run(model, args)
     if os.getenv("Q_FORCED_DIR"):
         from forced_decode import run
+
+        return run(model, args)
+    if os.getenv("Q_MEDIA_HTTP"):
+        from media_http import run
 
         return run(model, args)
     if os.getenv("Q_MEDIA") == "local":

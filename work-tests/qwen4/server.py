@@ -100,6 +100,7 @@ def exercise():
             timeout=120,
         ) as response:
             merged = ""
+            thinking = ""
             done = False
             for raw in response.iter_lines():
                 if not raw.startswith(b"data: "):
@@ -109,7 +110,13 @@ def exercise():
                     break
                 msg = json.loads(raw[6:])["choices"][0]["delta"]
                 merged += msg.get("content") or ""
-            save("stream", [merged == choice["message"]["content"], done, merged])
+                thinking += msg.get("reasoning") or ""
+            same = merged == (choice["message"]["content"] or "") and thinking == (
+                choice["message"].get("reasoning") or ""
+            )
+            save("stream", [same, done, merged])
+            if not same or not done:
+                raise RuntimeError(f"inconsistent {effort} reasoning or content stream")
     for prompt in [[], [16] * 4097]:
         r = requests.post(
             url + "/v1/completions",
@@ -181,6 +188,9 @@ def exercise():
 
 def main():
     with socket.socket() as sock:
+        # A previous loopback server can leave TIME_WAIT sockets. A live
+        # listener still prevents binding, including when using REUSEADDR.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
     args = [
         sys.executable,
@@ -196,15 +206,17 @@ def main():
         "--port",
         str(port),
         "--tensor-parallel-size",
-        "4",
+        str(len(os.environ["DLC_VISIBLE_DEVICES"].split(","))),
         "--dtype",
         "bfloat16",
         "--max-model-len",
-        "4096",
+        os.environ.get("Q_SERVE_LENGTH", "4096")
+        if os.getenv("Q_SERVE") == "1"
+        else "4096",
         "--max-num-batched-tokens",
         "512",
         "--max-num-seqs",
-        "4",
+        os.getenv("Q_MAX_SEQS", "4"),
         "--block-size",
         "256",
         "--no-enable-prefix-caching",
@@ -220,6 +232,49 @@ def main():
         "--kernel-config",
         '{"enable_jit_warmup":false}',
     ]
+    if os.getenv("Q_DRAIN_OUTPUT") == "1":
+        args[2:4] = [str(Path(__file__).with_name("serve_drained.py").resolve())]
+    if os.getenv("Q_NATIVE_CHAT") == "1":
+        if os.getenv("Q_DRAIN_OUTPUT") != "1":
+            raise ValueError("native chat needs the local API launcher")
+        args.extend(
+            [
+                "--enable-auto-tool-choice",
+                "--tool-call-parser",
+                "qwen4_tyd",
+                "--reasoning-parser",
+                "qwen4_tyd",
+                "--reasoning-parser-plugin",
+                str(Path(__file__).with_name("qwen4_chat_plugin.py").resolve()),
+            ]
+        )
+    if os.getenv("Q_SHUTDOWN_TIMEOUT"):
+        args.extend(["--shutdown-timeout", str(int(os.environ["Q_SHUTDOWN_TIMEOUT"]))])
+    depth = int(os.getenv("Q_MTP", "0"))
+    if depth:
+        if depth not in (1, 2, 3):
+            raise ValueError("Qwen4 supports MTP1-3")
+        args.extend(
+            [
+                "--speculative-config",
+                json.dumps(
+                    {
+                        "method": "mtp",
+                        "num_speculative_tokens": depth,
+                        "disable_padded_drafter_batch": os.getenv("Q_ASYNC") != "1",
+                    }
+                ),
+            ]
+        )
+    if os.getenv("Q_PREFIX") == "1":
+        args.remove("--no-enable-prefix-caching")
+        args.extend(["--enable-prefix-caching", "--mamba-cache-mode", "align"])
+    if os.getenv("Q_ASYNC") == "1":
+        args.remove("--no-async-scheduling")
+        args.append("--async-scheduling")
+        if not os.getenv("Q_GRAPH"):
+            args.remove("--enforce-eager")
+            args.extend(["--compilation-config", '{"mode":0,"cudagraph_mode":"NONE"}'])
     if os.environ.get("Q_STRICT_ROWS") == "1":
         if os.getenv("Q_REPLAY_SCHEDULER") != "1" or os.getenv("Q_GRAPH"):
             raise ValueError("Strict HTTP requires the eager bounded replay schedule")
@@ -239,13 +294,18 @@ def main():
                 json.dumps(
                     {
                         "cudagraph_mode": "FULL_DECODE_ONLY",
-                        "cudagraph_capture_sizes": [1, 2, 3, 4],
-                        "custom_ops": ["all"],
+                        "cudagraph_capture_sizes": [
+                            i * (depth + 1)
+                            for i in range(1, int(os.getenv("Q_MAX_SEQS", "4")) + 1)
+                        ],
+                        "custom_ops": json.loads(os.getenv("Q_CUSTOM_OPS", '["none"]')),
                     }
                 ),
             ]
         )
     (root / "command.json").write_text(json.dumps(args))
+    if os.getenv("Q_SERVE") == "1":
+        os.execv(args[0], args)
     with (root / "server.log").open("w") as f:
         proc = subprocess.Popen(
             args, start_new_session=True, stdout=f, stderr=subprocess.STDOUT
@@ -265,7 +325,18 @@ def main():
                 raise TimeoutError("server health check expired")
             from runtime import snapshot
 
-            snapshot(root, proc.pid)
+            snapshot(
+                root,
+                proc.pid,
+                expected=len(os.environ["DLC_VISIBLE_DEVICES"].split(",")),
+            )
+            if (
+                os.getenv("Q_GRAPH")
+                and "FULL_DECODE_ONLY" not in (root / "server.log").read_text()
+            ):
+                raise RuntimeError(
+                    "requested decode graph not found in engine configuration"
+                )
             if os.environ.get("Q_STABILITY") == "1":
                 from batch_stability import run_http
 
@@ -273,10 +344,18 @@ def main():
                 return
             if not os.environ.get("Q_ONLY_BENCH"):
                 exercise()
+            if os.environ.get("Q_HTTP_FEATURES") == "1":
+                from feature_check import run as features
+
+                features(root, post)
             if os.environ.get("Q_PROTOCOL") == "1":
                 from http_protocol import run as protocol
 
                 protocol(root, url, model)
+            if os.getenv("Q_NATIVE_CHAT") == "1":
+                from chat_check import run as chat_check
+
+                chat_check(root, url, model)
             if os.environ.get("Q_BENCH"):
                 from benchmark import run
 

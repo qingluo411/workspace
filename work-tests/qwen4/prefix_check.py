@@ -1,12 +1,17 @@
 """Check align restoration at block edges, signed suffixes and true sparse prompts."""
 
 import json
+import os
 import time
 
 
 def run(model, args):
     from vllm import SamplingParams
 
+    if os.getenv("Q_PREFIX_TRACE"):
+        from prefix_trace import install
+
+        model.collective_rpc(install, args=(str(args.run),))
     base = json.loads((args.run.parent / "M1-preflight/cases2/T2.json").read_text())[3][
         "ids"
     ]
@@ -35,7 +40,8 @@ def run(model, args):
         hot = query("hot", ids)
         assert cold["cached"] == 0
         assert hot["cached"] < n
-        if n > 512:
+        # EAGLE requires a lookahead block and discards the last match.
+        if n > (1024 if os.getenv("Q_MTP") else 512):
             assert hot["cached"] > 0
         assert cold["ids"] == hot["ids"], (cold, hot)
         if n in (1025, 2165):

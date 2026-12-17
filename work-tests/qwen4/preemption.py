@@ -88,4 +88,10 @@ def run(model, args):
             )
         (args.run / "preemption-summary.json").write_text(json.dumps(summary, indent=2))
     print("preemption results", summary, flush=True)
-    assert all(all(row["reuse"]) for row in summary)
+    assert len(summary) == 5
+    for phase in ("replay", "reuse"):
+        flags = [ok for row in summary for ok in row[phase]]
+        if len(flags) != 9 or not all(flags):
+            raise RuntimeError(
+                f"{phase} passed {sum(flags)}/{len(flags)} preemption checks"
+            )

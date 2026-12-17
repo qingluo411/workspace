@@ -1,5 +1,6 @@
 """An incomplete set or high-margin errors must not silently pass qualification."""
 
+import json
 import math
 
 import pytest
@@ -102,3 +103,29 @@ def test_http_stability_checks_prompt_and_generation(tmp_path, corrupt):
     result = json.loads((run / "batch-stability.json").read_text())
     assert result["counts"] == {"single": 54, "repeat": 36}
     assert result["differences"] == []
+
+
+def test_t2_diagnostic_cli(tmp_path, monkeypatch):
+    import sys
+
+    import acceptance
+
+    monkeypatch.setattr(
+        acceptance,
+        "verify_accuracy",
+        lambda path: {
+            "numerical_gate": False,
+            "needs_high_margin_review": True,
+            "all": {},
+        },
+    )
+    args = ["acceptance.py", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", args)
+    acceptance.main()
+    result = json.loads((tmp_path / "accuracy-check.json").read_text())
+    assert result["t2_role"] == "diagnostic"
+    assert result["task_quality"] == "not_evaluated"
+    monkeypatch.setattr(sys, "argv", args + ["--legacy-t2-gate"])
+    with pytest.raises(SystemExit) as e:
+        acceptance.main()
+    assert e.value.code == 2

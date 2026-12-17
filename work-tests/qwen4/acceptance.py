@@ -1,4 +1,4 @@
-"""Recompute Qwen4 T2 and service gates. Exit 2 for a valid but failing run."""
+"""Recompute T2 diagnostics and service checks without certifying task quality."""
 
 import argparse
 import csv
@@ -233,10 +233,17 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("accuracy", type=Path)
     p.add_argument("--services", type=Path, nargs=2, metavar=("EAGER", "GRAPH"))
+    p.add_argument(
+        "--legacy-t2-gate",
+        action="store_true",
+        help="Reproduce the retired CPU/TYD threshold exit code",
+    )
     args = p.parse_args()
     if not __debug__:
         raise RuntimeError("run with Python assertions enabled")
     result = {"run": args.accuracy.name, "accuracy": verify_accuracy(args.accuracy)}
+    result["task_quality"] = "not_evaluated"
+    result["t2_role"] = "diagnostic"
     if args.services:
         from service_comparison import compare
 
@@ -251,7 +258,7 @@ def main():
     )
     path.write_text(json.dumps(result, indent=2, allow_nan=False))
     print(path, result["accuracy"]["all"])
-    if (
+    if args.legacy_t2_gate and (
         not result["accuracy"]["numerical_gate"]
         or result["accuracy"]["needs_high_margin_review"]
     ):

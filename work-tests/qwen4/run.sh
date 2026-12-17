@@ -1,11 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
+if [[ -n ${Q_SOURCE_PATCH:-} ]]; then
+  [[ -z ${Q_WHEEL:-} && ${Q_SNAPSHOT:-0} == 1 ]] || { echo 'Source replay needs Q_SNAPSHOT=1 without a wheel'; exit 2; }
+  export Q_SOURCE_PATCH=$(realpath "$Q_SOURCE_PATCH")
+fi
 cd "$Q"
 if [[ -n ${Q_WHEEL:-} ]]; then
   export Q_WHEEL=$(realpath "$Q_WHEEL")
   [[ -d "$Q_WHEEL/unpacked/vllm_cl" && -f "$Q_WHEEL/SHA256SUMS" ]]
-  (cd "$Q_WHEEL" && sha256sum -c SHA256SUMS)
+  "$WS/.venv/bin/python" -B "$WS/work-tests/qwen4/verify_wheel.py" "$Q_WHEEL"
   [[ $(git -C "$Q/vllm" rev-parse HEAD) == "$(cat "$Q_WHEEL/engine")" ]]
   export PYTHONPATH="$Q/vllm:$Q_WHEEL/unpacked"
 fi
@@ -46,9 +50,44 @@ fi
 if [[ ${Q_TILES:-0} == 1 ]]; then export QWEN4_TILES="$run/tiles" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 if [[ ${Q_AUDIT:-0} == 1 ]]; then export QWEN4_AUDIT="$run/audit" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; mkdir "$QWEN4_AUDIT"; fi
 if [[ ${Q_LOGITS:-0} == 1 ]]; then export QWEN4_LOGITS_DIR="$run/logits"; mkdir "$QWEN4_LOGITS_DIR"; fi
+if [[ ${Q_SPARSE_REPLAY:-0} == 1 ]]; then
+  [[ ${Q_GRAPH:-0} == 1 ]] || { echo 'Sparse graph requires decode graph'; exit 2; }
+  export QWEN4_SPARSE_GRAPH=1
+fi
+if [[ -n ${Q_NATIVE_MOE:-}${Q_NATIVE_HC:-}${Q_NATIVE_PERF:-} ]]; then
+  libs=0
+  for path in "${Q_NATIVE_HC:-}" "${Q_NATIVE_MOE:-}" "${Q_NATIVE_PERF:-}"; do
+    if [[ -n $path ]]; then native=$(realpath "$path"); libs=$((libs+1)); fi
+  done
+  [[ $libs == 1 && -z ${Q_NATIVE_GDN:-} && -z ${Q_M5_STUDY:-} ]] || { echo 'Choose one kernel library per process'; exit 2; }
+  (cd "$native" && sha256sum -c SHA256SUMS)
+  mode=hc
+  if [[ -n ${Q_NATIVE_MOE:-}${Q_NATIVE_PERF:-} ]]; then
+    [[ ${QWEN4_BATCH_SHARED:-0} != 1 ]] || { echo 'Fixed MoE already batches the entire expert layer'; exit 2; }
+    (cd "$native" && test -s sim.json && test -s sim.log && ! grep -qE 'ERROR:|FATAL:' sim.log)
+    export QWEN4_FIXED_MOE=1
+    mode=moe
+  fi
+  if [[ -n ${Q_NATIVE_HC:-}${Q_NATIVE_PERF:-} ]]; then
+    hc_log=sim-hc.log
+    if [[ -n ${Q_NATIVE_HC:-} && ! -f $native/$hc_log ]]; then hc_log=sim.log; fi
+    (cd "$native" && test -s binding/qwen4_hc.so && test -s sim-hc.json && test -s "$hc_log" && ! grep -qE 'ERROR:|FATAL:' "$hc_log")
+    export QWEN4_HC_BINDING="$native/binding/qwen4_hc.so"
+  fi
+  if [[ -n ${Q_NATIVE_PERF:-} ]]; then mode=perf; fi
+  if [[ ${QWEN4_HC_MIX_LIMIT:-0} != 0 ]]; then
+    [[ $mode == perf ]] && grep -q 'qwen4_hc_mix.cpp$' "$native/SHA256SUMS" && grep -q '"mix_relative"' "$native/sim-hc.json" || { echo 'HC mix needs a verified mix library'; exit 2; }
+  fi
+  if [[ ${QWEN4_HC_INJECT_LIMIT:-0} != 0 ]]; then
+    [[ $mode == perf ]] && grep -q 'qwen4_hc_inject.cpp$' "$native/SHA256SUMS" && grep -q '"inject_relative"' "$native/sim-hc.json" || { echo 'HC injection needs a verified injection library'; exit 2; }
+  fi
+  export CUSTOM_KERNEL_PATH="$native/build/dlc_src"
+  export LD_LIBRARY_PATH="$CUSTOM_KERNEL_PATH:$LD_LIBRARY_PATH"
+  cp "$native/SHA256SUMS" "$run/$mode.sha256"
+fi
 export OMP_NUM_THREADS=4 DLCCL_ALGO=Ring DLC_SYN_COPY_ASYNC=O3
 printf '%q ' "$@" > "$run/args"
-env | grep -E '^(QWEN4_|Q_[A-Z0-9_]+=|VLLM_ENABLE_V1_MULTIPROCESSING=|VLLM_USE_|DLCCL_|DLC_SYN_|DLC_SKIP_|OMP_NUM_THREADS=|Q_MODEL=|PYTHONPATH=)' | sort > "$run/env"
+env | grep -E '^(CUSTOM_KERNEL_PATH=|LD_LIBRARY_PATH=|QWEN4_|Q_[A-Z0-9_]+=|VLLM_ENABLE_V1_MULTIPROCESSING=|VLLM_USE_|DLCCL_|DLC_SYN_|DLC_SKIP_|OMP_NUM_THREADS=|Q_MODEL=|PYTHONPATH=)' | sort > "$run/env"
 cltech_smi > "$run/smi"
 export DLC_VISIBLE_DEVICES=${DLC_VISIBLE_DEVICES:-0,1,2,3}
 IFS=',' read -ra cards <<< "$DLC_VISIBLE_DEVICES"
@@ -62,13 +101,22 @@ ss -ltn > "$run/ports"
 if [[ -n ${Q_WHEEL:-} ]]; then
   cp "$Q_WHEEL"/{tree,base,engine,source.patch,SHA256SUMS} "$run/"
 else
-  bash "$WS/work-tests/qwen4/snapshot.sh" "$run"
+  bash "$WS/work-tests/qwen4/snapshot.sh" "$run" "${Q_SOURCE_PATCH:-}"
+  if [[ ${Q_SNAPSHOT:-0} == 1 ]]; then
+    source_root="$run/source"
+    mkdir "$run/source"
+    git -C "$Q/vllm-cl" archive "$(cat "$run/tree")" vllm_cl | tar -xf - -C "$run/source"
+    cp "$Q/vllm-cl/vllm_cl/"{_version.py,vllm_cl_C*.so} "$run/source/vllm_cl/"
+    sha256sum "$run/source/vllm_cl/"{_version.py,vllm_cl_C*.so} > "$run/native.sha256"
+    export PYTHONPATH="$run/source:$PYTHONPATH"
+    printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
+  fi
 fi
 if [[ ${Q_TRACE:-0}${Q_TILES:-0}${Q_AUDIT:-0}${Q_LOGITS:-0}${Q_STEP_TRACE:-0}${Q_MARGIN_TRACE:-0}${Q_ROUTE_REPLAY:-0}${Q_ROLLBACK_TRACE:-0}${Q_MOE_TRACE:-0} != 000000000 ]]; then
   # Private copy only. Never change the source or a verified wheel in place.
   [[ -z ${Q_WHEEL:-} ]] || { echo 'Use source mode for diagnostic overlays'; exit 2; }
   mkdir "$run/instrumented"
-  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
   cp "$WS/work-tests/qwen4/patches/diagnostics.patch" "$run/"
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/diagnostics.patch"
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
@@ -78,7 +126,7 @@ if [[ ${Q_MTP_STEP:-0} == 1 ]]; then
   [[ -z ${Q_WHEEL:-} && -n ${Q_MTP:-} && -z ${Q_NATIVE_GDN:-} ]] || { echo 'Use a source MTP run for the sequential verifier'; exit 2; }
   if [[ ! -d $run/instrumented ]]; then
     mkdir "$run/instrumented"
-    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
     export PYTHONPATH="$run/instrumented:$PYTHONPATH"
     printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
   fi
@@ -103,7 +151,7 @@ if [[ -n ${Q_NATIVE_GDN:-} ]]; then
   export CUSTOM_KERNEL_PATH="$Q_NATIVE_GDN/build/dlc_src"
   export LD_LIBRARY_PATH="$CUSTOM_KERNEL_PATH:$LD_LIBRARY_PATH"
   mkdir "$run/instrumented"
-  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
   cp "$Q_NATIVE_GDN/SHA256SUMS" "$run/native.sha256"
   cp "$WS/work-tests/qwen4/patches/fp32-gdn.patch" "$run/"
   cp "$WS/work-tests/qwen4/native/precision.py" "$run/instrumented/vllm_cl/qwen4/"
@@ -116,7 +164,7 @@ if [[ ${Q_FULL_PROJECTION:-0} == 1 ]]; then
   [[ -z ${Q_WHEEL:-} && ${Q_MTP_STEP:-0} == 0 ]] || { echo 'Use source without MTP to test replicated projections'; exit 2; }
   if [[ ! -d $run/instrumented ]]; then
     mkdir "$run/instrumented"
-    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
     export PYTHONPATH="$run/instrumented:$PYTHONPATH"
     printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
   fi
@@ -125,21 +173,10 @@ if [[ ${Q_FULL_PROJECTION:-0} == 1 ]]; then
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/full-projection.patch"
   sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,full_projection}.py "$run/full-projection.patch" > "$run/projection.sha256"
 fi
-if [[ ${Q_SPARSE_REPLAY:-0} == 1 ]]; then
-  [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented && ${Q_GRAPH:-0} == 1 && -z ${Q_ASYNC:-} && -z ${Q_MTP:-} && ${#cards[@]} == 4 ]] || { echo 'Sparse replay probe requires synchronous TP4 graph source only'; exit 2; }
-  mkdir "$run/instrumented"
-  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
-  export PYTHONPATH="$run/instrumented:$PYTHONPATH"
-  printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
-  cp "$WS/work-tests/qwen4/patches/sparse-replay.patch" "$run/"
-  cp "$WS/work-tests/qwen4/sparse_replay.py" "$run/instrumented/vllm_cl/qwen4/"
-  patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/sparse-replay.patch"
-  sha256sum "$run/instrumented/vllm_cl/qwen4/"{graph,qsa,sparse_replay}.py "$run/sparse-replay.patch" > "$run/sparse-replay.sha256"
-fi
 if [[ ${Q_STRICT_ROWS:-0} == 1 ]]; then
   [[ -z ${Q_WHEEL:-} && ! -d $run/instrumented && ${Q_REPLAY_SCHEDULER:-0} == 1 && -z ${Q_GRAPH:-} && -z ${Q_MTP:-} && -z ${Q_MEDIA:-} && -z ${Q_ASYNC:-} ]] || { echo 'Use the isolated replay schedule in eager source mode'; exit 2; }
   mkdir "$run/instrumented"
-  cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+  cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
   export PYTHONPATH="$run/instrumented:$PYTHONPATH"
   printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
   cp "$WS/work-tests/qwen4/patches/strict-rows.patch" "$run/"
@@ -160,7 +197,7 @@ if [[ -n ${Q_M5_STUDY:-} ]]; then
   [[ -z ${Q_WHEEL:-} && ${Q_FORCED:-0} == 1 && ${#cards[@]} == 4 && -z ${Q_GRAPH:-} && -z ${Q_MTP:-} && -z ${Q_ASYNC:-} ]] || { echo 'M5 study requires isolated forced TP4 synchronous eager'; exit 2; }
   if [[ ! -d $run/instrumented ]]; then
     mkdir "$run/instrumented"
-    cp -r "$Q/vllm-cl/vllm_cl" "$run/instrumented/"
+    cp -r "${source_root:-$Q/vllm-cl}/vllm_cl" "$run/instrumented/"
     export PYTHONPATH="$run/instrumented:$PYTHONPATH"
     printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$run/env"
   fi
@@ -188,4 +225,7 @@ if [[ ${Q_MEDIA:-} == local ]]; then
   set -- --length 4096 --budget 512
 fi
 if [[ ${Q_API:-0} == 1 ]]; then exec "$WS/.venv/bin/python" -Bu "$WS/work-tests/qwen4/server.py" "$run" >"$run/log" 2>&1; fi
+if [[ ${Q_MEDIA_HTTP:-} == serve && ${Q_TIMEOUT:-0} == 0 ]]; then
+  exec "$WS/.venv/bin/python" -Bu "$WS/work-tests/qwen4/smoke.py" "$run" "$@" >"$run/log" 2>&1
+fi
 exec timeout -k 45 "${Q_TIMEOUT:-1200}" "$WS/.venv/bin/python" -Bu "$WS/work-tests/qwen4/smoke.py" "$run" "$@" >"$run/log" 2>&1

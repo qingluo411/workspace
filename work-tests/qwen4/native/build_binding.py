@@ -7,16 +7,26 @@ import torch
 from torch.utils.cpp_extension import load
 
 
-def build(dest):
+def build(dest, name="qwen4_gdn"):
+    inject = name == "qwen4_hc_inject"
+    mix = name == "qwen4_hc_mix" or inject
+    if mix:
+        name = "qwen4_hc"
+    source = {
+        "qwen4_gdn": "launcher.cpp",
+        "qwen4_hc": "hc_launcher.cpp",
+    }[name]
     include = Path("/usr/local/chipltech/synapse/include")
     load(
-        name="qwen4_gdn",
-        sources=[str(Path(__file__).with_name("launcher.cpp").resolve())],
+        name=name,
+        sources=[str(Path(__file__).with_name(source).resolve())],
         build_directory=str(dest),
         is_python_module=False,
         verbose=True,
         extra_include_paths=[str(include), str(include / "external_includes")],
-        extra_cflags=["-O2", "-g0"],
+        extra_cflags=["-O2", "-g0"]
+        + (["-DQWEN4_HC_MIX"] if mix else [])
+        + (["-DQWEN4_HC_INJECT"] if inject else []),
         extra_ldflags=[
             "-ltorch_dlc",
             "-lc10_dlc",
@@ -25,9 +35,18 @@ def build(dest):
             "-ldlc_runtime",
         ],
     )
-    assert torch._C._dispatch_has_kernel_for_dispatch_key("qwen4_tyd::gdn128", "DLC")
-    print(torch.ops.qwen4_tyd.gdn128.default._schema)
+    for op in (
+        ["qwen4_tyd::gdn128"]
+        if name == "qwen4_gdn"
+        else (
+            ["qwen4_hc::norm"]
+            + (["qwen4_hc::mix"] if mix else [])
+            + (["qwen4_hc::inject"] if inject else [])
+        )
+    ):
+        assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "DLC")
+        print("Registered", op)
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]).resolve())
+    build(Path(sys.argv[1]).resolve(), *sys.argv[2:])

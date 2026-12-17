@@ -9,6 +9,27 @@ from pathlib import Path
 import torch
 
 
+def video_input(frames, fps):
+    """Preserve the capture timeline while meeting Qwen4's two-frame minimum."""
+    import math
+
+    from transformers.video_utils import VideoMetadata
+
+    count = len(frames)
+    if not 1 <= count <= 8 or not math.isfinite(fps) or fps <= 0:
+        raise ValueError("provide 1-8 frames and a valid frame rate")
+    indices = list(range(count))
+    # The processor pads odd tails later but rejects T=1 in the earlier resize.
+    # Repeat the same source index so the sole temporal patch is still at 0 s.
+    if count == 1:
+        frames = frames.repeat(2, axis=0)
+        indices.append(0)
+    metadata = VideoMetadata(total_num_frames=count, fps=fps, frames_indices=indices)
+    return {"type": "video", "video": frames}, {
+        "videos_kwargs": {"do_sample_frames": False, "video_metadata": [metadata]}
+    }
+
+
 def prepare(dest):
     from PIL import Image
     from transformers import AutoProcessor
@@ -33,7 +54,6 @@ def prepare(dest):
     else:
         import cv2
         import numpy as np
-        from transformers.video_utils import VideoMetadata
 
         path = args.video.resolve(strict=True)
         video = cv2.VideoCapture(str(path))
@@ -51,15 +71,8 @@ def prepare(dest):
             video.release()
         if not frames or not fps > 0:
             raise ValueError("video has no frames or missing frame rate")
-        parts.append({"type": "video", "video": np.stack(frames)})
-        meta = VideoMetadata(
-            total_num_frames=len(frames),
-            fps=fps,
-            frames_indices=list(range(len(frames))),
-        )
-        options = {
-            "videos_kwargs": {"do_sample_frames": False, "video_metadata": [meta]}
-        }
+        video_part, options = video_input(np.stack(frames), fps)
+        parts.append(video_part)
     parts.append({"type": "text", "text": args.question})
     processor = AutoProcessor.from_pretrained(
         model, trust_remote_code=True, local_files_only=True

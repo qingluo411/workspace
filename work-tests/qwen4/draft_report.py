@@ -58,11 +58,19 @@ def compare(base, run):
     stats = data[-1]["metrics"]
     accepted = stats.get("vllm:spec_decode_num_accepted_tokens", 0)
     drafted = stats.get("vllm:spec_decode_num_draft_tokens", 0)
+    warm = data[0]["metrics"]
+    assert data[0]["name"] == "warm"
+    net_accepted = accepted - warm.get("vllm:spec_decode_num_accepted_tokens", 0)
+    net_drafted = drafted - warm.get("vllm:spec_decode_num_draft_tokens", 0)
     median = statistics.median(
         row["dt"] for row in data if row["name"].startswith("seq-")
     )
     result = {
         "run": run.name,
+        "reference": base.name,
+        "net_accepted": net_accepted,
+        "net_drafted": net_drafted,
+        "net_ratio": net_accepted / net_drafted if net_drafted else None,
         "matched": exact,
         "total": total,
         "through_eos": natural,
@@ -81,16 +89,17 @@ def compare(base, run):
         exact,
         total,
         natural,
-        accepted,
-        drafted,
+        net_accepted,
+        net_drafted,
         round(median, 3),
         round(64 / median, 2),
         round(emitted / seconds, 2),
         flush=True,
     )
-    (run / "draft-comparison.json").write_text(json.dumps(result))
+    (run / f"draft-vs-{base.name}.json").write_text(json.dumps(result, indent=2))
+    return result
 
 
 if __name__ == "__main__":
-    for p in sys.argv[1:]:
+    for p in sys.argv[2:]:
         compare(Path(sys.argv[1]), Path(p))

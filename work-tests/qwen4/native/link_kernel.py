@@ -59,9 +59,21 @@ def inspect(path):
 
 
 def link(build, stock, mode="gdn"):
-    if mode not in ("fixed-moe", "gdn"):
+    if mode not in ("fixed-moe", "gdn", "hc", "perf", "mix", "inject"):
         raise ValueError(mode)
-    name = "qwen4_gdn128" if mode == "gdn" else "vllm_fused_moe_bf16_index_shuffle"
+    names = {
+        "gdn": ("qwen4_gdn128",),
+        "hc": ("qwen4_hc_norm",),
+        "inject": (
+            "vllm_fused_moe_bf16_index_shuffle",
+            "qwen4_hc_norm",
+            "qwen4_hc_mix",
+            "qwen4_hc_inject",
+        ),
+        "mix": ("vllm_fused_moe_bf16_index_shuffle", "qwen4_hc_norm", "qwen4_hc_mix"),
+        "perf": ("vllm_fused_moe_bf16_index_shuffle", "qwen4_hc_norm"),
+        "fixed-moe": ("vllm_fused_moe_bf16_index_shuffle",),
+    }[mode]
     entry = "dlc_src/CMakeFiles/custom_dlc_perf_lib.dir/entry_points.cpp.o"
     cmd = subprocess.check_output(
         ["ninja", "-t", "commands", entry], cwd=build, text=True
@@ -75,7 +87,9 @@ def link(build, stock, mode="gdn"):
         if line.startswith(f"build {target}: ")
     ]
     inputs = rule.split(" ||")[0].split()[3:]
-    own = {entry, f"dlc_src/{name}_dlc.o", f"dlc_src/{name}_xys1_dlc.o"}
+    own = {entry}
+    for name in names:
+        own.update((f"dlc_src/{name}_dlc.o", f"dlc_src/{name}_xys1_dlc.o"))
     assert own.issubset(inputs) and len(inputs) == len(set(inputs))
     objects = [(build if obj in own else stock) / obj for obj in inputs]
     assert all(p.is_file() and p.suffix == ".o" for p in objects)
@@ -98,8 +112,12 @@ def link(build, stock, mode="gdn"):
     )
     old = inspect(Path("/usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so"))
     new = inspect(build / target)
-    if mode == "fixed-moe":
-        key = "custom_" + name
+    for name in names[1:] if mode in ("perf", "mix", "inject") else ():
+        extra = new.pop("custom_" + name)
+        assert all(extra[0])
+        print("verified additional HC kernel", name, extra, flush=True)
+    if mode in ("fixed-moe", "perf", "mix", "inject"):
+        key = "custom_" + names[0]
         before = old.pop(key)
         after = new.pop(key)
         assert (
@@ -119,13 +137,15 @@ def link(build, stock, mode="gdn"):
             flush=True,
         )
         return
-    extra = new.pop("custom_qwen4_gdn128")
-    assert all(extra[0]) and new == old, "baseline kernel or ABI changed"
+    added = {name: new.pop("custom_" + name) for name in names}
+    assert all(all(entry[0]) for entry in added.values()) and new == old, (
+        "baseline kernel or ABI changed"
+    )
     print(
         "Verified",
         len(old),
-        "unchanged kernel registrations and XYS pairs, new GDN",
-        extra,
+        "unchanged kernel registrations and XYS pairs, additions",
+        added,
         flush=True,
     )
 

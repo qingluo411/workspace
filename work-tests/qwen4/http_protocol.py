@@ -91,7 +91,7 @@ def cases(tok):
         yield name, effort, ids, cities
 
 
-def multi_cases(tok):
+def tool_conversations():
     def prior_pair(cities):
         return [
             {
@@ -135,11 +135,15 @@ def multi_cases(tok):
         mock(0, "Dublin"),
         {"role": "assistant", "content": "Dublin: sample-0. Vienna: sample-1."},
     ]
-    for name, messages, answer in [
+    yield from [
         ("sequential", follow, ["Rome"]),
         ("parallel", [prompt], ["Paris", "Rome"]),
         ("parallel-history", sample + [prompt], ["Paris", "Rome"]),
-    ]:
+    ]
+
+
+def multi_cases(tok):
+    for name, messages, answer in tool_conversations():
         ids = tok.apply_chat_template(
             conversation=messages,
             tools=[tool_schema()],
