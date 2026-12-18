@@ -400,3 +400,16 @@ def test_mixed_api_bursts_are_explicit_and_do_not_leak_to_bench():
     for case, number in (("bench", "10"), ("api", "0"), ("serve", "100")):
         with pytest.raises(SystemExit):
             profile(case, "--api-batches", number)
+
+
+def test_64k_uses_matching_graph_and_server_budgets():
+    from profile_run import parse, prepare
+
+    options = ["--wheel", "/tmp/w", "--tile-gather", "--sparse-capacity", "65536"]
+    args = parse(["long-context", "mtp3", "serve", *options])
+    command, env = prepare(args, {})
+    assert env["QWEN4_SPARSE_GRAPH_MAX"] == env["Q_SERVE_LENGTH"] == "65536"
+    assert command[command.index("--length") + 1] == "65536"
+    for case in ("long", "continuation", "media-serve"):
+        with pytest.raises(SystemExit):
+            parse(["bad", "mtp3", case, *options])

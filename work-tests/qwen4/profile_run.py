@@ -64,7 +64,7 @@ def parse(argv=None):
     parser.add_argument("--compact-sparse-draft", action="store_true")
     parser.add_argument("--resume-prompt", action="store_true")
     parser.add_argument(
-        "--sparse-capacity", type=int, choices=(4096, 8192, 16384, 32768)
+        "--sparse-capacity", type=int, choices=(4096, 8192, 16384, 32768, 65536)
     )
     parser.add_argument("--long-cases", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--dry-run", action="store_true")
@@ -102,6 +102,8 @@ def parse(argv=None):
         parser.error(
             "custom graph capacity requires tile gather with long, continuation or serve"
         )
+    if args.sparse_capacity == 65536 and args.case != "serve":
+        parser.error("64K is supported by the text service, long fixtures stop at 32K")
     if args.case == "continuation" and args.prefix:
         parser.error("continuation checks require a cold run without prefix caching")
     if args.long_cases != 1 and args.case != "long":
