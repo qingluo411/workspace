@@ -12,11 +12,13 @@ from gpqa_eval import (
     digest,
     endpoint,
     generate,
+    generation_protocol,
     identity,
     merge_runs,
     metrics,
     parse_answer,
     prompt,
+    read_run,
     validate_record,
 )
 
@@ -158,7 +160,12 @@ def test_resume_keeps_previous_truncation_and_submits_only_missing(tmp_path):
     tokenize.json.return_value = {"count": 24, "max_model_len": 4096}
     completion = Mock()
     completion.json.return_value = {
-        "choices": [{"message": {"content": "FINAL: C"}, "finish_reason": "stop"}],
+        "choices": [
+            {
+                "message": {"content": "FINAL: C", "reasoning": "FINAL: B"},
+                "finish_reason": "stop",
+            }
+        ],
         "usage": {"prompt_tokens": 24, "completion_tokens": 4, "total_tokens": 28},
     }
     session.post.side_effect = [tokenize] * 3 + [completion]
@@ -166,3 +173,153 @@ def test_resume_keeps_previous_truncation_and_submits_only_missing(tmp_path):
     assert session.post.call_count == 4 and rows[:2] == prefix
     assert session.post.call_args.args == ("http://localhost:8000/v1/chat/completions",)
     assert metrics(rows)["correct"] == 1
+
+
+def test_window_budget_and_early_length_stop():
+    from gpqa_context import CONTEXT, check_item, preflight
+
+    item = record(0, "", "length")
+    item["max_tokens"] = CONTEXT - 24
+    client = Mock()
+    client.post.return_value.json.return_value = {"count": 24, "max_model_len": CONTEXT}
+    assert preflight(client, "http://localhost:8000", CASES[:1], [item]) == [24]
+    client.post.return_value.json.return_value["max_model_len"] = 32768
+    with pytest.raises(ValueError, match="context"):
+        preflight(client, "http://localhost:8000", CASES[:1], [item])
+    with pytest.raises(ValueError, match="early length"):
+        check_item(item, CASES[0], 24)
+    item["response"]["usage"].update(
+        completion_tokens=CONTEXT - 24,
+        total_tokens=CONTEXT,
+        completion_tokens_details={"reasoning_tokens": CONTEXT - 24},
+    )
+    check_item(item, CASES[0], 24)
+    item["max_tokens"] -= 1
+    with pytest.raises(ValueError, match="budget"):
+        check_item(item, CASES[0], 24)
+
+
+def test_shards_are_scored_in_frozen_order(tmp_path):
+    from gpqa_context import CONTEXT, combine
+
+    previous = [record(0), record(1, "", "length"), record(2, "FINAL: D")]
+    updated = [record(0, "FINAL: A"), record(1), record(2)]
+    protocol = generation_protocol(1234)
+    sources = []
+    for shard in (0, 1):
+        dst = tmp_path / f"shard{shard}"
+        dst.mkdir()
+        indices = list(range(shard, 3, 2))
+        meta = {
+            **protocol,
+            "shard": shard,
+            "shards": 2,
+            "indices": indices,
+            "input_lengths": [24] * 3,
+        }
+        (dst / "manifest.json").write_text(json.dumps(meta))
+        for i in indices:
+            (dst / f"{i:03}.json").write_text(
+                json.dumps(
+                    {
+                        **updated[i],
+                        "max_tokens": CONTEXT - 24,
+                        "response": {
+                            **updated[i]["response"],
+                            "id": f"resp{i}",
+                            "reasoning": "FINAL: B",
+                            "seed": 1234 + i,
+                        },
+                    }
+                )
+            )
+        sources.append(dst)
+    args = SimpleNamespace(
+        output=tmp_path / "combined", combine=list(reversed(sources))
+    )
+    combine(args, CASES, previous, protocol)
+    summary = json.loads((args.output / "summary.json").read_text())
+    assert (summary["correct"], summary["gained"], summary["lost"]) == (2, 2, 1)
+    assert [
+        json.loads(line)["index"]
+        for line in (args.output / "records.jsonl").read_text().splitlines()
+    ] == [0, 1, 2]
+    with pytest.raises(ValueError, match="different protocol"):
+        combine(args, CASES, previous, generation_protocol(1235))
+    args.combine = [sources[0]] * 2
+    with pytest.raises(ValueError, match="duplicate"):
+        combine(args, CASES, previous, protocol)
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+def test_model_card_sampling_and_thinking_only_truncation(tmp_path, field):
+    session = Mock()
+    tokenized = Mock()
+    tokenized.json.return_value = {"count": 24, "max_model_len": 65536}
+    reply = Mock()
+    reasoning = "开头\nFINAL: C\n" + "sample block " * 8000 + "尾部"
+    reply.json.return_value = {
+        "choices": [
+            {
+                "message": {field: reasoning, "content": None},
+                "finish_reason": "length",
+                "token_ids": [21] * 2048,
+            }
+        ],
+        "usage": {
+            "prompt_tokens": 24,
+            "completion_tokens": 2048,
+            "total_tokens": 2072,
+            "completion_tokens_details": {"reasoning_tokens": 2048},
+        },
+    }
+    session.post.side_effect = [tokenized, reply]
+    args = SimpleNamespace(
+        url="http://localhost:8000", model="m", output=tmp_path, max_tokens=2048
+    )
+    settings = generation_protocol(321)
+    rows = generate(
+        args, CASES[:1], session, {**settings, "rows": 1, "max_tokens": 2048}
+    )
+    body = session.post.call_args.kwargs["json"]
+    meta = json.loads((tmp_path / "manifest.json").read_text())
+    for key, value in {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "include_reasoning": True,
+        "return_token_ids": True,
+    }.items():
+        assert body[key] == meta[key] == value
+    assert body["seed"] == 321
+    assert body["chat_template_kwargs"] == {
+        "reasoning_effort": "high",
+        "preserve_thinking": True,
+    }
+    stored = json.loads((tmp_path / "records.jsonl").read_text())
+    assert stored["response"]["reasoning"] == reasoning
+    assert stored["response"]["token_ids"] == [21] * 2048
+    assert (
+        stored["output"] == "" and stored["predicted"] is None and not stored["correct"]
+    )
+    assert metrics(rows)["truncated_thinking_only"] == 1
+    assert read_run(tmp_path, CASES[:1], meta)[0] == rows
+    with pytest.raises(ValueError, match="protocol"):
+        read_run(tmp_path, CASES[:1], {**meta, "temperature": 0})
+
+
+def test_reported_thoughts_must_survive_and_direct_answers_are_allowed():
+    response = {**record(0)["response"], "seed": 71, "reasoning": None}
+    with pytest.raises(ValueError, match="missing reasoning"):
+        check_response(response, 2048, expected_seed=71)
+    response["usage"]["completion_tokens_details"]["reasoning_tokens"] = 0
+    check_response(response, 2048, expected_seed=71)
+    with pytest.raises(ValueError, match="sampling seed"):
+        check_response(response, 2048, expected_seed=72)
+    with pytest.raises(ValueError, match="token IDs"):
+        check_response({**response, "token_ids": [1]}, 2048, expected_seed=71)
+    with pytest.raises(ValueError, match="abnormal reasoning"):
+        check_response({**response, "reasoning": "!!！！！"}, 2048, expected_seed=71)

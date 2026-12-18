@@ -16,6 +16,41 @@ DIAMOND_SHA256 = "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd3
 CHOICES = ("A", "B", "C", "D")
 FINAL = re.compile(r"(?im)\bFINAL\s*[:：]\s*([ABCD])\b")
 
+# Qwen/Qwen4-35B-A3B model card, API Usage, Thinking Mode.
+THINKING_SAMPLING = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+TEMPLATE = {"reasoning_effort": "high", "preserve_thinking": True}
+CAPTURE = {"include_reasoning": True, "return_token_ids": True}
+DEFAULT_SAMPLING_SEED = 20261218
+
+
+def generation_protocol(sampling_seed):
+    return {
+        **THINKING_SAMPLING,
+        **TEMPLATE,
+        **CAPTURE,
+        "sampling_seed": sampling_seed,
+        "seed_rule": "sampling_seed + zero-based CSV index",
+    }
+
+
+def stored_protocol(folder):
+    """Read-only support for the original greedy, hidden-reasoning baseline."""
+    meta = json.loads((folder / "manifest.json").read_text())
+    if meta.get("temperature") == 0 and not meta.get("include_reasoning"):
+        return {
+            "temperature": 0,
+            "reasoning_effort": "high",
+            "preserve_thinking": False,
+        }
+    return generation_protocol(meta["sampling_seed"])
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -89,10 +124,7 @@ def chat_input(model, text):
     return {
         "model": model,
         "messages": [{"role": "user", "content": text}],
-        "chat_template_kwargs": {
-            "reasoning_effort": "high",
-            "preserve_thinking": False,
-        },
+        "chat_template_kwargs": dict(TEMPLATE),
     }
 
 
@@ -117,17 +149,18 @@ def check_capacity(session, url, model, cases, max_tokens):
     return counts
 
 
-def request(session, url, model, text, max_tokens):
+def request(session, url, model, text, max_tokens, *, seed=DEFAULT_SAMPLING_SEED):
     response = session.post(
         endpoint(url, "/v1/chat/completions"),
         json={
             **chat_input(model, text),
-            "temperature": 0,
+            **THINKING_SAMPLING,
+            **CAPTURE,
+            "seed": seed,
             "max_tokens": max_tokens,
             "stream": False,
-            "include_reasoning": False,
         },
-        timeout=600,
+        timeout=(10, max(600, max_tokens / 5)),
     )
     response.raise_for_status()
     data = response.json()
@@ -136,7 +169,9 @@ def request(session, url, model, text, max_tokens):
     content = message.get("content") or ""
     return {
         "content": content,
-        "reasoning": message.get("reasoning"),
+        "reasoning": message.get("reasoning") or message.get("reasoning_content"),
+        "token_ids": choice.get("token_ids"),
+        "seed": seed,
         "finish_reason": choice.get("finish_reason"),
         "usage": data.get("usage"),
         "id": data.get("id"),
@@ -150,7 +185,7 @@ def identity(case):
     }
 
 
-def check_response(result, max_tokens, expected_prompt=None):
+def check_response(result, max_tokens, expected_prompt=None, *, expected_seed=None):
     content = result["content"]
     if not isinstance(content, str) or re.search(r"[!！]{5}|\ufffd", content):
         raise ValueError("abnormal generated text")
@@ -164,16 +199,34 @@ def check_response(result, max_tokens, expected_prompt=None):
         raise ValueError("inconsistent token counts")
     if result["finish_reason"] not in ("stop", "length"):
         raise ValueError("unexpected stop reason")
+    if expected_seed is not None:
+        if result.get("seed") != expected_seed:
+            raise ValueError("sampling seed mismatch")
+        reasoning = result.get("reasoning")
+        count = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if count is not None and not 0 <= count <= usage["completion_tokens"]:
+            raise ValueError("invalid reasoning token count")
+        if not reasoning and count != 0:
+            raise ValueError("missing reasoning text, check the native chat parser")
+        if reasoning is not None and (
+            not isinstance(reasoning, str) or re.search(r"[!！]{5}|\ufffd", reasoning)
+        ):
+            raise ValueError("abnormal reasoning text")
+        ids = result.get("token_ids")
+        if ids is not None and (
+            not isinstance(ids, list) or len(ids) != usage["completion_tokens"]
+        ):
+            raise ValueError("incomplete output token IDs")
 
 
-def validate_record(row, case, max_tokens):
+def validate_record(row, case, max_tokens, *, expected_seed=None):
     if any(row[k] != v for k, v in identity(case).items()):
         raise ValueError(f"case identity mismatch at {case['index']}")
     if row["error"] is not None:
         if row["response"] is not None or row["output"]:
             raise ValueError("error record contains a response")
     else:
-        check_response(row["response"], max_tokens)
+        check_response(row["response"], max_tokens, expected_seed=expected_seed)
         if row["output"] != row["response"]["content"]:
             raise ValueError("response text mismatch")
     pred = parse_answer(row["output"])
@@ -232,7 +285,7 @@ def summarize(rows):
 def read_run(folder, cases, protocol, *, partial=False):
     manifest = json.loads((folder / "manifest.json").read_text())
     for key, value in protocol.items():
-        if manifest[key] != value:
+        if manifest.get(key) != value:
             raise ValueError(f"protocol mismatch in {folder}: {key}")
     indices = manifest.get("indices", list(range(manifest["rows"])))
     if len(indices) != manifest["rows"] or len(set(indices)) != len(indices):
@@ -249,7 +302,13 @@ def read_run(folder, cases, protocol, *, partial=False):
     for row in rows:
         if not 0 <= row["index"] < len(cases):
             raise ValueError("unexpected index")
-        validate_record(row, cases[row["index"]], protocol["max_tokens"])
+        seed = protocol.get("sampling_seed")
+        validate_record(
+            row,
+            cases[row["index"]],
+            protocol["max_tokens"],
+            expected_seed=None if seed is None else seed + row["index"],
+        )
     return rows, manifest
 
 
@@ -297,15 +356,27 @@ def generate(args, cases, session, manifest, resume_from=None):
         stream.flush()
         for case, n in zip(cases[start_at:], counts[start_at:], strict=True):
             start = time.monotonic()
+            seed = manifest.get("sampling_seed", DEFAULT_SAMPLING_SEED) + case["index"]
+            result = None
             try:
                 result = request(
-                    session, args.url, args.model, prompt(case), args.max_tokens
+                    session,
+                    args.url,
+                    args.model,
+                    prompt(case),
+                    args.max_tokens,
+                    seed=seed,
                 )
-                check_response(result, args.max_tokens, n)
+                check_response(result, args.max_tokens, n, expected_seed=seed)
             except (KeyError, TypeError, ValueError, requests.RequestException) as exc:
                 write_json(
                     args.output / "interrupted.json",
-                    {"index": case["index"], "error": str(exc), "completed": len(rows)},
+                    {
+                        "index": case["index"],
+                        "error": str(exc),
+                        "completed": len(rows),
+                        "response": result,
+                    },
                 )
                 raise
             predicted = parse_answer(result["content"])
@@ -344,7 +415,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--url", default="http://127.0.0.1:19170")
     parser.add_argument("--model", default="Qwen4-35B-A3B")
-    parser.add_argument("--seed", type=int, default=20261218)
+    parser.add_argument(
+        "--seed", type=int, default=20261218, help="answer choice shuffle seed"
+    )
+    parser.add_argument(
+        "--sampling-seed",
+        type=int,
+        default=DEFAULT_SAMPLING_SEED,
+        help="generation seed before adding the zero-based question index",
+    )
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--limit", type=int, default=198)
     mode = parser.add_mutually_exclusive_group()
@@ -370,9 +449,11 @@ def main():
         "dataset_sha256": digest(args.dataset),
         "shuffle_seed": args.seed,
         "model": args.model,
-        "temperature": 0,
-        "reasoning_effort": "high",
-        "preserve_thinking": False,
+        **(
+            stored_protocol(args.merge[0])
+            if args.merge
+            else generation_protocol(args.sampling_seed)
+        ),
         "max_tokens": args.max_tokens,
         "prompt_protocol": "zero-shot closed-book, final answer marker",
     }
