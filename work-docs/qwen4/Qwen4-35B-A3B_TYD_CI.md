@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B 在 TYD 四卡上的 CI 准确率与性能监控
 
-**交付给 CI 团队 · 2026-12-21 · 单实例 4 张 TYD · BF16 · V1 · TP4 / DP1 / PP1**
+**交付给 CI 团队 · 2026-12-21 修订版 · 单实例 4 张 TYD · BF16 · V1 · TP4 / DP1 / PP1**
 
 本文包含版本选择、数据校验、服务启动和回收、GPQA Diamond 评测、HTTP 性能测试、回归比较以及全部 CI 脚本。只需交付本 Markdown 文件。使用原始文件执行第 2 节的提取命令，无需个人工作区、旧评测结果、补丁或另一个测试仓库。运行还需要团队源码读取权限、匹配的 TYD 基础镜像、模型权重和 GPQA 数据，获取与校验方式见下文。
 
@@ -10,6 +10,7 @@
 
 | 任务 | 触发建议 | 固定工作量 | 成功依据 |
 |---|---|---|---|
+| HC 注册与分发 | 每次重建 PyTorch、插件或算子库 | 独立进程加载 3 个算子，再执行设备用例 | 3 个 DLC 分发均存在，真机数值与隔离检查通过 |
 | 服务冒烟 | 每次代码或镜像变化 | 4K、单请求、关闭 MTP | 模型名称与容量正确，4 个 worker 加载预期库，算术应答、退出、回收成功 |
 | 性能 | 每夜及性能相关变更 | 3 档配置 × 并发 1、2、4，每档 96 个正式请求 | 9 份汇总、864 条正式请求、图重放及 MTP 计数可核验 |
 | GPQA 基本检查 | 依赖或代码变更 | 三道短题及一条 2,827 token 的长提示 | 校验接口、输入模板、思考和回答字段，单列基本检查结果 |
@@ -41,6 +42,25 @@
 
 构建时使用完整库生成的 `enabled_kernels.hpp` 配置 PyTorch。仅更换动态库会遗漏编译期注册声明。新构建写在本任务目录。插件在显式开启固定分界时核对 TP4、行主序、专家规格及实际加载路径。**算子库、PyTorch 和绑定均不使用 SHA-256 白名单。** 运行库指纹用于记录版本和防止断点续跑时混用构建。模型、数据集、提示与输入长度校验独立保留。
 
+### 1.4 三个 HC 算子如何进入 PyTorch
+
+HC（HyperConnection）维护四路残差。团队分支新增了三个设备内核，并在独立的 C++ 动态库中向 PyTorch 注册对应接口。此方案复用主线 PyTorch 的 DLC 分发机制，无需在 PyTorch 仓库新增 Qwen4 专属算子。重编 PyTorch 是为了匹配第 1.3 节的分发逻辑和生成头文件。
+
+| 环节 | 代码和产物 | CI 应检查什么 |
+|---|---|---|
+| 编译设备内核 | `DLC_Custom_Kernel/dlc_kernels/vllm/qwen4_hc_{norm,mix,inject}.cpp` → `build/kernels/dlc_src/libcustom_dlc_perf_lib.so` | 完整库导出三个 `custom_qwen4_hc_*` 名称。本次 TYD 清单共 3,085 项，后续以实际能力核验 |
+| 编译外部绑定 | `DLC_Custom_Kernel/tools/qwen4/build_binding.py` 使用 `torch.utils.cpp_extension.load(..., is_python_module=False)` 编译同目录的 `hc_launcher.cpp` → `build/binding/qwen4_hc.so` | 使用本次构建的 DLC PyTorch 和匹配的 Synapse。绑定文件单独交付，插件 wheel 不含该文件 |
+| 注册接口 | `hc_launcher.cpp` 中的 `TORCH_LIBRARY(qwen4_hc, m)` 在进程加载绑定时执行，`m.def` 定义接口，`m.impl` 绑定 `c10::DispatchKey::DLC` | 独立 Python 进程只导入 torch，调用 `torch.ops.load_library` 后验证三个 DLC 实现 |
+| 执行推理 | `vllm-cl/vllm_cl/qwen4/hyperconnection.py` 读取 `QWEN4_HC_BINDING`，加载绑定并调用 `torch.ops.qwen4_hc.*`。C++ 通过 `KernelDesc.launch` 发射同名设备内核 | 每个 worker 独立加载，检查实际库路径和执行日志。构建进程中的注册不会传递给新 worker |
+
+| PyTorch 调用 | 设备入口 | 本轮启用条件 |
+|---|---|---|
+| `torch.ops.qwen4_hc.norm(x, weight, eps)` | `custom_qwen4_hc_norm` | 四组 2,048 维 RMSNorm，1–1,024 行 |
+| `torch.ops.qwen4_hc.mix(x, gate)` | `custom_qwen4_hc_mix` | 四路门控加权平均，`QWEN4_HC_MIX_LIMIT=1024` |
+| `torch.ops.qwen4_hc.inject(residual, block, gate)` | `custom_qwen4_hc_inject` | 残差写回，`QWEN4_HC_INJECT_LIMIT=256` |
+
+表中的行数是一次算子的输入行数。优化档使用连续、零存储偏移的 BF16 输入，超出适用形状时由插件走分段计算。MoE 固定专家分界、稀疏注意力掩码修复均沿用已有 PyTorch 接口。稀疏回归会把 KV 第 0 行填成 NaN，检查排序和取数之后被掩码的位置已清零，防止零权重与 NaN 相乘污染有效行。
+
 ## 2. 从单文件生成可执行脚本
 
 将本文保存为 `Qwen4-35B-A3B_TYD_CI.md`，在其所在目录执行。每次独立构建使用新目录。断点续跑直接回到原来的 `q4-ci`，跳过提取和构建。
@@ -53,7 +73,7 @@ from pathlib import Path
 import sys, re
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
 blocks = re.findall(r"^<!-- file: ([a-z_.]+) -->\n```(?:python|bash)\n(.*?)^```$", text, re.M|re.S)
-names = {"prepare.sh","materials.py","ci.py","serve.py","chat_parser.py","gpqa.py","perf.py","compare.py","verify_sparse.py"}
+names = {"prepare.sh","materials.py","ci.py","serve.py","chat_parser.py","gpqa.py","perf.py","compare.py","verify_sparse.py","verify_hc.py"}
 if len(blocks)!=len(names) or {n for n,_ in blocks}!=names:
     raise SystemExit("Incomplete document or altered code fences")
 folder = Path("q4-ci")
@@ -99,6 +119,20 @@ bash prepare.sh 2>&1 | tee prepare.log
 cat build/revisions build/wheels.sha256
 ```
 
+`team` 的构建顺序为完整算子库 → 配套头文件与 PyTorch → 独立 HC 绑定 → 引擎与插件 wheel。构建结束自动在新的 Python 进程运行 `verify_hc.py`。将 `build/hc-registration.json` 与构建记录共同归档。只想复查注册时，在 `q4-ci` 下运行下面的命令，无需占用设备。
+
+```bash
+(
+  set -eu
+  export PYTHONPATH="$PWD/pytorch"
+  export CUSTOM_KERNEL_PATH="$PWD/build/kernels/dlc_src"
+  export LD_LIBRARY_PATH="$CUSTOM_KERNEL_PATH:$PWD/pytorch/torch/lib:$LD_LIBRARY_PATH"
+  python -B verify_hc.py
+)
+```
+
+预期 `before` 为空，`after` 中 `qwen4_hc::norm`、`qwen4_hc::mix`、`qwen4_hc::inject` 均为 `true`，`vllm_cl_imported` 为 `false`。该测试只确认注册和导出清单。数值正确性由第 3.1 节的设备测试验证，实际服务调用由第 3.2 节核对。
+
 在专用四卡 Runner 执行 `cltech_smi`、`ss -ltn`，确认目标卡空闲、HTTP 端口及通信初始化端口 13774 无冲突。禁止在同一节点同时启动两套任务。每次构建导出 `build/revisions`、`build/wheels.sha256`、`build/model.json`、`build/lane`、`prepare.log` 和 CI 镜像摘要。
 
 ## 3. 启动服务和运行任务
@@ -140,7 +174,18 @@ cltech_smi > results/devices-after.txt
 
 服务检查 `/health`、`/v1/models`、四个 worker 的动态库路径与插件扩展、一次文本问答及退出状态。默认启动超时 20 分钟。CI 取消时先向 `ci.py` 发送 SIGTERM，并给排空和清理预留至少 180 秒。保留 CI 容器或作业级超时兜底，退出后复核显存和端口。不要在共享机器按进程名批量终止或重置设备。
 
-### 3.2 仅启动服务供人工联调
+### 3.2 如何确认四个 worker 使用了 HC
+
+`ci.py` 先从 worker 映射中核对实际库路径，再在服务退出后按进程号检查 `Qwen4 HC norm active`、`mix active`、`inject active` 和固定分界日志，把结果写入 `summary.json` 的 `hc` 字段。保留服务的 worker PID 日志前缀，缺少证据时检查原始日志。
+
+| 作业 | 预期绑定 | 判定依据 |
+|---|---|---|
+| `smoke`、`perf --mode target` | 关闭 | 四个 worker 均不加载 `qwen4_hc.so`，无 HC 调用记录 |
+| `perf --mode fast`、`perf --mode mtp3`、`gpqa-basic`、`gpqa` | 开启 | 同一组四个 PID 均映射指定绑定且记录三项 HC 与固定分界入口 |
+
+这些日志证明对应实现已被调用，实际解码图是否重放需另查第 5 节的重放证据。本次归档的 10 个作业通过上述日志复核。旧汇总没有 `hc` 字段，使用新版脚本记录时应重新建立相同协议的比较基线。
+
+### 3.3 仅启动服务供人工联调
 
 此模式占用前台终端，不运行监控客户端。下列命令任选一条，结束时先排空请求并按 Ctrl+C。切换配置须重启。不要把自动测试命令指向已占用的端口。
 
@@ -168,6 +213,15 @@ cat results/gpqa-basic/summary.json
 ```
 
 按原 CSV 从 1 计数，物理 142、化学 40、生物 157 各取一题，按历史生成较短的样本选择，每题最多生成 2,048 个 token。第 128 题使用 2,827 token 输入，最多生成 32 个 token，仅检查长输入跨越稀疏预填充边界。沿用 64K 服务、相同采样和原始索引种子。检查 `scope=basic`、`scored=3`、`requests=4`、`prefill_2827=true` 以及逐题答案，单列选错和截断。基本检查不能估算全量准确率，禁止与完整基线直接比较。
+
+本次团队组合的四个请求均正常返回。计分题自然停止，长题按指定上限结束。基本检查的退出码反映任务执行状态，CI 应另读取 `correct`、`valid_answers` 和 `truncated` 做质量告警。
+
+| 原题号 | 学科 | 输入 token | 生成 token | 本次判定 |
+|---:|---|---:|---:|---|
+| 142 | 物理 | 193 | 240 | 正确 |
+| 40 | 化学 | 215 | 435 | 正确 |
+| 157 | 生物 | 248 | 373 | 正确 |
+| 128 | 生物 | 2,827 | 32 | 通过长提示预填充检查，未计分 |
 
 ### 4.2 仅按需执行全量评测
 
@@ -242,7 +296,7 @@ MTP3 草稿接受率分别为 46.30%、46.11%、41.78%。单、双并发吞吐�
 | 2 | 32.069 / 717.100 / 59.142 | 36.019 / 690.608 / 52.691 | 39.554 / 734.082 / 44.155 | +9.81% |
 | 4 | 49.626 / 1181.859 / 72.053 | 55.350 / 1121.164 / 64.616 | 50.478 / 1096.582 / 71.054 | −8.80% |
 
-MTP3 历史接受率依次为 46.30%、46.11%、42.01%。四并发时已有负收益，CI 关注同档相对历史的变化。单并发建议用 mtp3，双并发首字优先用 fast，吞吐优先可用 mtp3，四并发用 fast。
+MTP3 历史接受率依次为 46.30%、46.11%、42.01%。P25 仅供趋势参考，当前选型依据见第 5.1 节。
 
 ## 6. 结果采集、告警与排障
 
@@ -267,6 +321,8 @@ python compare.py "$BASELINE/mtp3-c4" results/mtp3-c4
 
 **产物清单**　每个任务保存 `manifest.json`（实际命令、环境开关、模型和构建指纹）、`workers.json`、`server-*.log` 及 `summary.json`。准确率另存 `input_lengths.json`、逐题 JSON 和 `records.jsonl`，含思考正文、最终回答、输出 ID、种子、请求 ID、停止原因和评分。性能另存 `workload.json`、含预热记录的 `sse.jsonl`，汇总包含三轮吞吐、延迟和推测计数。只在受限存储保留原始输出及日志，公开看板仅使用汇总值。显存峰值由 CI 设备采集器按卡每秒采样，任务前后快照不能代替峰值。
 
+**HC 排障**　如果出现 `undefined symbol` 或 `libtorch_dlc.so` 找不到，检查 `PYTHONPATH`、`LD_LIBRARY_PATH` 和构建绑定时使用的 torch，使用同一套库重新构建绑定。注册成功但报 `unknown kernel name` 时核查 `CUSTOM_KERNEL_PATH`、完整库的导出清单和实际 worker 映射。优化档缺少 `active` 记录时，查看绑定路径、行数上限、输入布局和日志前缀。可重启 `target` 对照隔离问题。不要在存活进程中热换绑定或底层库。
+
 **排障顺序**　先确认读取的是哪套 `build/site` 和库，再查端口、显存、模型与数据指纹。缺思考字段或模板长度漂移时核对原生解析器和 tokenizer。性能数据无效时查图重放、前缀和异步是否误开、是否混入其他请求。若服务异常结束，检查本任务的 PID 和后代，避免误停同机其他服务。不要为跳过检查而修改散列、降低题数或更改采样。
 
 ### 6.1 本版交接验证范围
@@ -275,7 +331,7 @@ python compare.py "$BASELINE/mtp3-c4" results/mtp3-c4
 
 ## 7. 可执行脚本全文
 
-所有 CI 客户端和启动脚本均可从本文提取。HC 及固定分界的设备测试随上表算子仓库一同检出。
+本文可提取 10 个文件，包括构建、HC 独立注册检查、稀疏验证、服务、评测和比较脚本。HC 及固定分界的设备测试随上表算子仓库一同检出。
 
 ### 7.1 `prepare.sh`
 
@@ -334,6 +390,7 @@ if [[ "$LANE" == team ]]; then
     python DLC_Custom_Kernel/tools/qwen4/build_binding.py "$out/binding"
     test -s "$out/kernels/dlc_src/libcustom_dlc_perf_lib.so"
     test -s "$out/binding/qwen4_hc.so"
+    python -B verify_hc.py
 fi
 ( cd vllm
   VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.1rc0+dlc VLLM_SKIP_VERSION_SUFFIX=1 \
@@ -509,6 +566,9 @@ def workers(pid,meta):
             continue
         for name,want in expected.items():
             check({Path(x).resolve() for x in paths if Path(x).name==name}=={want.resolve()}, name)
+        if "qwen4_hc.so" not in expected:
+            check(not any(Path(x).name=="qwen4_hc.so" for x in paths),
+                  f"unexpected HC library in target worker {child.pid}")
         used=[x for x in paths if Path(x).name in (*expected,"libtorch_dlc.so","libc10_dlc.so",
             "libsynapse_core.so","libdlc_runtime.so","libhl-thunk.so","libdlccl.so")
             or Path(x).name.startswith("vllm_cl_C.")]
@@ -559,6 +619,23 @@ def stop(p):
             pass
     p.wait(timeout=20)
     raise RuntimeError("service session did not drain")
+
+def verify_activation(log, runtime, mode):
+    expected = set(runtime["pids"])
+    check(len(expected) == 4, "four distinct worker PIDs required")
+    enabled = mode in ("fast", "mtp3")
+    markers = {op: f"Qwen4 HC {op} active" for op in ("norm", "mix", "inject")}
+    markers["fixed_moe"] = "Qwen4 fixed MoE active"
+    evidence = {}
+    for name, marker in markers.items():
+        seen = {int(pid) for pid in re.findall(
+            r"\bpid=(\d+)\)[^\n]*?" + re.escape(marker) + r"\b", log)}
+        if enabled:
+            check(seen == expected, f"{name} PID mismatch: {seen} vs {expected}")
+        else:
+            check(marker not in log, f"unexpected {name} in target")
+        evidence[name] = sorted(seen)
+    return dict(enabled=enabled, worker_pids=evidence)
 
 def validate_graph(log,c,depth):
     check(re.search(fr"Qwen4 graph replay {c*(depth+1)} [1-9]\d* live {c}\b",log),
@@ -651,6 +728,7 @@ def execute(a):
     check(code in (0,-signal.SIGTERM) and (clean or drained) and not BAD.search(text),
           f"server error, inspect {log}")
     result["worker_grace_warning"] = not clean
+    result["hc"] = verify_activation(text, runtime, mode)
     with socket.socket() as probe:
         check(probe.connect_ex(("127.0.0.1",a.port)) != 0, "port still busy")
     if a.job=="perf":
@@ -1270,4 +1348,43 @@ def run():
 
 if __name__ == "__main__":
     run()
+```
+
+### 7.10 `verify_hc.py`
+
+<!-- file: verify_hc.py -->
+```python
+"""Check the team binding in a fresh process, without importing vLLM."""
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+root = Path(__file__).resolve().parent
+build = root / "build"
+binding = (build / "binding/qwen4_hc.so").resolve(strict=True)
+manifest = json.loads((build / "kernels/dlc_src/kernel_exports.json").read_text())
+exports = {row["name"] for row in manifest["exports"]}
+ops = ("norm", "mix", "inject")
+missing = {"custom_qwen4_hc_" + op for op in ops} - exports
+if missing:
+    raise RuntimeError(f"Missing device kernels: {sorted(missing)}")
+if not Path(torch.__file__).resolve().is_relative_to((root / "pytorch").resolve()):
+    raise RuntimeError(f"Expected the team PyTorch, found {torch.__file__}")
+before = sorted(name for name in torch._C._dispatch_get_all_op_names()
+                if name.startswith("qwen4_hc::"))
+if before:
+    raise RuntimeError(f"Use a fresh Python process, already registered: {before}")
+torch.ops.load_library(str(binding))
+names = ["qwen4_hc::" + op for op in ops]
+after = {name: torch._C._dispatch_has_kernel_for_dispatch_key(name, "DLC")
+         for name in names}
+record = dict(before=before, after=after, binding=str(binding),
+              torch_file=torch.__file__, torch_commit=torch.version.git_version,
+              vllm_cl_imported="vllm_cl" in sys.modules)
+if record["vllm_cl_imported"] or not all(after.values()):
+    raise RuntimeError(record)
+(build / "hc-registration.json").write_text(json.dumps(record, indent=2))
+print(json.dumps(record))
 ```
