@@ -1,0 +1,1096 @@
+# Qwen4-35B-A3B 在 TYD 四卡上的 CI 准确率与性能监控
+
+**交付给 CI 团队 · 2026-12-21 · 单实例 4 张 TYD · BF16 · V1 · TP4 / DP1 / PP1**
+
+本文包含版本选择、数据校验、服务启动和回收、GPQA Diamond 评测、HTTP 性能测试、回归比较以及全部 CI 脚本。只需交付本 Markdown 文件。使用原始文件执行第 2 节的提取命令，无需个人工作区、旧评测结果、补丁或另一个测试仓库。运行还需要团队源码读取权限、匹配的 TYD 基础镜像、模型权重和 GPQA 数据，获取与校验方式见下文。
+
+## 1. 监控对象与任务安排
+
+**持续监控建议使用 `team`。** 首次接入先构建并运行四卡冒烟，再跑性能矩阵和完整 GPQA，评审后将该组结果固化为比较基线。各任务独占一组四卡，串行执行。以下频率和报警值为建议，可由 CI 团队调整。
+
+| 任务 | 触发建议 | 固定工作量 | 成功依据 |
+|---|---|---|---|
+| 服务冒烟 | 每次代码或镜像变化 | 4K、单请求、关闭 MTP | 模型名称与容量正确，4 个 worker 加载预期库，算术应答、退出、回收成功 |
+| 性能 | 每夜及性能相关变更 | 3 档配置 × 并发 1、2、4，每档 96 个正式请求 | 9 份汇总、864 条正式请求、图重放及 MTP 计数可核验 |
+| 准确率 | 周末、发布候选、关键算子变更 | GPQA Diamond 198 道，每实例一次 1 题，64K、MTP3 | 198 个唯一响应、0 请求错误、逐题记录及全量汇总 |
+| 回归对比 | 每个正式任务完成后 | 对比同配置已批准基线 | 分开标记任务失败与指标告警，保留新旧版本和结果 |
+
+### 1.1 代码选择
+
+| 仓库 | 分支 | 首次接入锁定提交 |
+|---|---|---|
+| `ChipLTech/vllm` | `main` 的固定提交 | `d9af2e9ffaf306ccaeaa501430009634eeb9ed96` |
+| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `c147fa649bfcdf71f36babbbdb5ed3086cccfeaa` |
+| `ChipLTech/DLC_Custom_Kernel` | `qingluo_feat_qwen4_261221` | `d3227e7a5103dee6be61edcc9901a572c39fdf35` |
+
+`prepare.sh` 包含 SSH 克隆地址。首次不设置 `PLUGIN_REV` 和 `KERNEL_REV`。之后可由 CI 传入已审核的完整提交号，或将相应变量设为 `tip` 取该分支本次拉取的 HEAD。实际提交写入 `build/revisions`。一次只升级一个变量便于归因。引擎保持固定。未使用 TP8、EP、量化、V2 或 torch-cl 插件模式。
+
+### 1.2 三种运行环境
+
+| `LANE` | 实际加载内容 | 用途 |
+|---|---|---|
+| `team` | 编译上述团队算子分支的**完整库**和可选 HC 绑定，优化档加载 HC。保持 `QWEN4_FIXED_MOE` 关闭 | 日常监控候选。首次需要建立本环境的基线 |
+| `system` | 直接使用镜像中已安装的完整系统库，不加载独立 HC | 首次排查引擎和插件。仅支持 `smoke` 和 `perf --mode target` |
+| `ref` | `target` 用指定系统库，其他档位用已验收的 `inject02` 完整库及绑定并开启固定分界路径 | 复核历史优化配置。需要预先从团队制品管理系统挂载下表二进制，缺失时改在新目录使用 `team` |
+
+固定专家分界优化在插件中有**整库散列白名单**。同一分支重编后散列可能改变。`team` 不修改白名单，保留常规验证隔离，未开启依赖固定分界的混合提议和稀疏草稿压紧优化。内核本身的分界逻辑仍按输入形状生效。新库经专项、真机和整模复核后，再由研发更新白名单并建立新的监控配置。禁止用只含四个算子的模拟器测试库启动整模。
+
+| `ref` 制品 | SHA-256 |
+|---|---|
+| 系统 `libcustom_dlc_perf_lib.so` | `aa2e27fe5416abe2a79319c3abc69ef49b859a339325dcea9e75c2bc2d08c941` |
+| `inject02/libcustom_dlc_perf_lib.so` | `4a66514d4f15ea7f247acb8eb117f369a820f80c220c438d04cdaed3d89d423a` |
+| `inject02/qwen4_hc.so` | `269ee5cfd3b4a1c88514e33b2ca44fc1fb4efbedc42c8522701db6f0a5a5f72b` |
+
+历史 GPQA 使用插件树 `6304bff66fa1a30f60619714f9916ae7c22a6902`，其运行源码与表中插件提交一致。历史性能使用 P25 树 `61b3a477549db524b288ee88a8e1a987a648ac41`。本文重建 wheel，`ref` 复用内核配方，仍需记录实际 wheel 散列。历史数字用于核对量级，不能跨环境设为硬门槛。
+
+## 2. 从单文件生成可执行脚本
+
+将本文保存为 `Qwen4-35B-A3B_TYD_CI.md`，在其所在目录执行。每次独立构建使用新目录。断点续跑直接回到原来的 `q4-ci`，跳过提取和构建。
+
+```bash
+set -euo pipefail
+umask 077
+python - Qwen4-35B-A3B_TYD_CI.md <<'PY'
+from pathlib import Path
+import sys, re
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+blocks = re.findall(r"^<!-- file: ([a-z_.]+) -->\n```(?:python|bash)\n(.*?)^```$", text, re.M|re.S)
+names = {"prepare.sh","materials.py","ci.py","serve.py","chat_parser.py","gpqa.py","perf.py","compare.py"}
+if len(blocks)!=len(names) or {n for n,_ in blocks}!=names:
+    raise SystemExit("Incomplete document or altered code fences")
+folder = Path("q4-ci")
+folder.mkdir()
+for name, source in blocks:
+    (folder/name).write_text(source, encoding="utf-8")
+print("Extracted", len(blocks), "files")
+PY
+cd q4-ci
+bash -n prepare.sh
+python -m py_compile *.py
+```
+
+### 2.1 Runner 物料
+
+- 使用已具备传统 DLC vLLM 构建和服务依赖的 Linux TYD 镜像。已测环境为 Python 3.10.12、DLC PyTorch 2.5.0（运行时报告 `7e97a4a4e130`）、Transformers 5.18.0、tiktoken 0.14.0、safetensors 0.8.0、numpy 1.26.4、requests 2.34.2、psutil 7.2.2。镜像应包含适配 DLC 的媒体依赖、C++ 工具链、Git、curl、CMake、Ninja、setuptools、setuptools-scm、wheel 和 pip。构建使用 `--no-deps`，避免替换已安装的 DLC PyTorch。
+- 基础环境参照驱动 v26.3.7 / API 26、TYD RT ABI 4.0.0、DLCSynapse `0dd51cda8cd7`、DLC_CL `38c004e89828`、CLsim `59a6ea77d564`、DLC LLVM `5365a2947db6`。使用预构建镜像，不随每轮拉取其 main。保存镜像摘要和实际库散列。
+- 模型使用 `Qwen/Qwen4-35B-A3B` 的含 MTP 后训练 BF16 权重，含 33 片 safetensors、原生 tokenizer 和编码代码。挂载受信任的只读快照。无缓存时可在联网备料机上用 `modelscope download --model Qwen/Qwen4-35B-A3B --local_dir "$MODEL"` 获取，再经 `materials.py` 核对 51 个运行文件的组合指纹。完整权重约 106 GiB。首次校验需顺序读完整个模型。服务将使用 `--trust-remote-code`，不要跳过来源审核。
+- GPQA 由 Irving David Rein 等提供，原始发布包来自 `idavidrein/gpqa@56686c06f5e19865c153de0fdb11be3890014df7`，CC BY 4.0。下载地址、作者公开的解压口令、ZIP 和 CSV 校验均在 `materials.py`。离线节点将原始 `dataset.zip` 预置在当前目录。不得把题库正文、逐题答案或思考正文上传到公开看板。
+
+### 2.2 环境设置与构建
+
+以下路径为 Runner 的挂载示例，按 CI 镜像修改。工作目录需可写，建议把构建产物和断点结果保存在同一持久卷。后续命令均在同一工作目录执行。新 shell 重新导出卡序和动态库路径。`LANE` 在构建时固定，修改环境变量不会改变已有构建。
+
+```bash
+set -euo pipefail
+export MODEL=/models/Qwen4-35B-A3B
+export CARDS=0,1,2,3
+export LANE=team
+export LLVM_PATH=/opt/dlc/LLVM
+export SYSTEM_KERNEL_DIR=/usr/local/chipltech/synapse/lib
+export LD_LIBRARY_PATH=/usr/local/chipltech/dlccl/lib:/usr/local/chipltech/simulator/lib:/usr/local/chipltech/synapse/lib:/usr/local/chipltech/kernel:/usr/local/chipltech/bluejay/build
+# 仅复核历史优化库时，在运行 prepare.sh 前改用以下设置
+# export LANE=ref REF_NATIVE=/artifacts/inject02
+python - <<'PY'
+import torch, transformers, requests, psutil, numpy, sys
+print(sys.version, torch.__version__, torch.version.git_version, transformers.__version__)
+assert hasattr(torch, "dlc") and hasattr(torch, "dlc_vllm_kpool_select_topk")
+assert hasattr(torch, "dlc_sparse_attention_kv_cache")
+PY
+bash prepare.sh 2>&1 | tee prepare.log
+cat build/revisions build/wheels.sha256
+```
+
+在专用四卡 Runner 执行 `cltech_smi`、`ss -ltn`，确认目标卡空闲、HTTP 端口及通信初始化端口 13774 无冲突。禁止在同一节点同时启动两套任务。每次构建导出 `build/revisions`、`build/wheels.sha256`、`build/model.json`、`build/lane`、`prepare.log` 和 CI 镜像摘要。
+
+## 3. 启动服务和运行任务
+
+**推荐 CI 直接执行第 3.1、4、5 节的命令。** 每个命令自动启动独立服务、探测就绪、执行测试、清理进程并输出 JSON。任务独占回环地址，禁止混入其他流量。默认端口 19175，参数 `--port` 可修改。`--dry-run` 只生成启动计划。
+
+### 3.1 首次冒烟
+
+```bash
+set -euo pipefail
+mkdir -p results
+cltech_smi > results/devices-before.txt
+python ci.py smoke results/smoke --dry-run > results/smoke-plan.json
+python ci.py smoke results/smoke
+cat results/smoke/summary.json
+cltech_smi > results/devices-after.txt
+```
+
+服务检查 `/health`、`/v1/models`、四个 worker 的动态库路径与插件扩展、一次文本问答及退出状态。默认启动超时 20 分钟。CI 取消时先向 `ci.py` 发送 SIGTERM，并给排空和清理预留至少 180 秒。保留 CI 容器或作业级超时兜底，退出后复核显存和端口。不要在共享机器按进程名批量终止或重置设备。
+
+### 3.2 仅启动服务供人工联调
+
+此模式占用前台终端，不运行监控客户端。下列命令任选一条，结束时先排空请求并按 Ctrl+C。切换配置须重启。不要把自动测试命令指向已占用的端口。
+
+```bash
+python ci.py gpqa results/manual --serve-only
+# 或运行性能服务
+# python ci.py perf results/manual --mode mtp3 --c 1 --serve-only
+```
+
+在另一终端验证接口。就绪后应返回 `Qwen4-35B-A3B`，GPQA 服务总长为 65,536，性能服务为 4,096。
+
+```bash
+curl -fsS http://127.0.0.1:19175/health
+curl -fsS http://127.0.0.1:19175/v1/models
+curl -fsS http://127.0.0.1:19175/metrics | grep 'spec_decode_num_' || true
+```
+
+## 4. GPQA Diamond 准确率
+
+在 `team` 或 `ref` 环境下运行，首次运行使用空目录。历史样本逐题耗时合计约 28.33 小时，来自两套独立四卡服务的合并结果。本方案在一套四卡服务上串行执行，建议初次预留 48–72 小时并允许续跑。按实际产能调整超时。
+
+```bash
+set -euo pipefail
+python ci.py gpqa results/gpqa --dry-run > gpqa-plan.json
+python -u ci.py gpqa results/gpqa 2>&1 | tee -a gpqa-client.log
+cat results/gpqa/summary.json
+```
+
+- **服务**　最大总长度 65,536，分块预算 512，配置 4 个槽位，客户端始终只有一个请求在途。开启 MTP3、异步调度、解码图、原生聊天解析，关闭前缀缓存。调用 `/tokenize` 预检全部 198 条提示，核对输入长度向量与历史指纹。每题最大生成数为 65,536 减实际输入长度，思考和最终回答共享预算。
+- **试题**　保持 CSV 行序。索引 i 从 0 开始，先放正确答案及 3 个干扰项，再用 Python `Random(20261218+i)` 洗牌位置。重复干扰项保留。使用英文单轮、零样例、闭卷提示，完整文本内嵌于 `gpqa.py`。
+- **采样**　`temperature=1.0`、`top_p=0.95`、`top_k=20`、`min_p=0`、`presence_penalty=0`、`repetition_penalty=1`。模板设 `reasoning_effort=high`、`preserve_thinking=true`。请求设 `include_reasoning=true`、`return_token_ids=true`，生成种子为 20261218+i。
+- **判分**　只在最终正文中按内嵌正则提取最后一个 FINAL 选项。无有效选项按错误计，截断不从分母剔除。遇到 `length` 必须核对总 token 恰为 65,536。思考字段只存档，不计分。准确率是 `correct/198`，JSON 采用 0–1 小数。
+- **续跑**　每题校验通过后原子写入 `000.json` 至 `197.json`。同一构建和工作目录重跑原命令会比对 manifest、加载库、题目、种子、预算和判分，跳过合格记录。未返回的请求从题首重跑。缺题、重复响应、提前截断、协议错误、HTTP 错误均不给出有效汇总。已完成目录禁止覆盖。更换版本、路径、卡序或端口请另开目录。
+
+**历史质量参照**　172/198，准确率 **86.87%**，95% Wilson 区间 81.46%–90.88%，190 份有效答案、18 题选错、8 题到上限未给出答案、0 请求错误。生成 2,037,405 个 token，其中思考 1,973,707 个。官方公开 GPQA 为 86.9，完整协议尚未确认。CI 使用固定的内部协议，单题变化约为 0.505 个百分点。采样有波动，单次下降先复核。
+
+## 5. 性能 benchmark
+
+性能采用独立的 HTTP SSE 客户端，复现历史固定输入和计时方法。`target` 为普通解码图，`fast` 为融合配置且关闭 MTP，`mtp3` 在同一融合配置上开启三步推测。单独判断推测收益时比较 `mtp3` 与 `fast`。`team` 与 `ref` 的优化路径不同，须分别建基线。
+
+```bash
+set -euo pipefail
+# 单档诊断。诊断和全矩阵不要写入同一目录
+python ci.py perf results/check-c4 --mode mtp3 --c 4 --port 19180 --dry-run
+# 正式矩阵。每个单元均启动并停止独立服务
+port=19200
+for c in 1 2 4; do
+    for mode in target fast mtp3; do
+        port=$((port+1))
+        python -u ci.py perf "results/$mode-c$c" --mode "$mode" --c "$c" --port "$port"
+    done
+done
+python - <<'PY'
+from pathlib import Path
+import json
+for c in (1,2,4):
+    cells = [json.loads(Path(f"results/{m}-c{c}/summary.json").read_text())
+             for m in ("target","fast","mtp3")]
+    assert all(r["requests"]==96 and r["output_tokens"]==12288 for r in cells)
+    t,f,s = [r["median_round_tok_s"] for r in cells]
+    print(f"c={c} target={t:.3f} fast={f:.3f} mtp3={s:.3f} MTP delta={(s/f-1):+.2%}")
+PY
+```
+
+- 4,096 总长，512 预填充预算，BF16，同步，关闭前缀缓存，`FULL_DECODE_ONLY`。普通图捕获 1/2/3/4 行，MTP3 捕获 4/8/12/16 行。历史并发 1、2 的优化档启用 `QWEN4_RESUME_PROMPT`，并发 4 关闭。必须看到对应满批的目标图重放，MTP3 还需有提议图重放和正的草稿计数。
+- 使用 `/v1/completions` 和脚本内的 128 个固定 token ID，温度 0，忽略 EOS，严格生成 128 个 token。每批 c 个请求通过线程屏障一起发出，收齐整批后再发下一批。每档暖机 5 批，随后 3 轮每轮 32 条请求。每条检查 `[DONE]`、实际 ID 数和 usage。
+- 每轮吞吐为 4,096 个实际输出 token 除以该轮最晚结束与最早开始之间的墙钟秒数，包含预填充和批间空隙。报告三轮中位数。TTFT 为请求发出到第一个 token ID 到达，TPOT 为首末 ID 时间差除以 127，E2E 包含结束事件。延迟分位数在每档 96 条正式请求上计算，同一 SSE 事件内的 ID 按同时到达计。MTP 接受率取预热后与正式结束时 `/metrics` 计数器之差，按已接受草稿数除以提出草稿数计算。
+
+### 5.1 P25 历史短请求基线
+
+每格依次为 **总输出 token/s、TTFT P95 毫秒、TPOT P50 毫秒**。以下数值只适用于该 128/128 测试，不能推算 64K 长文本的速度。
+
+| 并发 | target | fast | mtp3 | MTP3 相对 fast |
+|---:|---|---|---|---:|
+| 1 | 19.065 / 347.791 / 50.146 | 21.244 / 346.816 / 44.728 | 28.778 / 353.446 / 32.268 | +35.46% |
+| 2 | 32.069 / 717.100 / 59.142 | 36.019 / 690.608 / 52.691 | 39.554 / 734.082 / 44.155 | +9.81% |
+| 4 | 49.626 / 1181.859 / 72.053 | 55.350 / 1121.164 / 64.616 | 50.478 / 1096.582 / 71.054 | −8.80% |
+
+MTP3 历史接受率依次为 46.30%、46.11%、42.01%。四并发时已有负收益，CI 关注同档相对历史的变化。单并发建议用 mtp3，双并发首字优先用 fast，吞吐优先可用 mtp3，四并发用 fast。
+
+## 6. 结果采集、告警与排障
+
+首次在新环境完成全矩阵后，人工检查版本、卡序、能力开关、输入协议和服务回收情况，将批准的 `results` 快照复制到只读制品区，后续挂载为 `BASELINE`。建议比较时固定机器型号、固件、镜像、运行库、输入和调度，仅改变待测版本。脚本校验配置和客户端指纹，版本、镜像及硬件变动需要 CI 看板额外分组。
+
+```bash
+export BASELINE=/ci-artifacts/qwen4/approved/team
+python compare.py "$BASELINE/gpqa" results/gpqa
+# 性能比较按档分别执行，建议每档作为单独的 CI 比较步骤
+python compare.py "$BASELINE/mtp3-c4" results/mtp3-c4
+```
+
+| 状态 | 处理办法 |
+|---|---|
+| `ci.py` 退出 0 且产生 `summary.json` | 完整运行，允许纳入同环境趋势。`worker_grace_warning=true` 时单列退出告警，检查日志、端口和占用 |
+| `ci.py` 非零、进程超时、缺最终汇总 | 基础设施或测试失败，保留原始数据，不记为 0 分或 0 吞吐 |
+| `compare.py` 退出 0 | 指标未触发本节建议告警 |
+| `compare.py` 退出 2 | 同环境正确题数减少或无答案截断增加，或吞吐下降超过 5%、TTFT P95 或 TPOT P50 上升超过 5%。建议复测并打开逐题或逐轮差异 |
+| 比较时异常、版本条件不符 | 标为不可比，排查输入或重新批准独立基线 |
+| NaN、Inf、异常连续感叹号、设备断言、越界、跨请求污染 | 立即停用相关配置，隔离日志并排查。脚本只能检测可见输出和部分日志特征，CI 还应接入设备监控 |
+
+**产物清单**　每个任务保存 `manifest.json`（实际命令、环境开关、模型和构建指纹）、`workers.json`、`server-*.log` 及 `summary.json`。准确率另存 `input_lengths.json`、逐题 JSON 和 `records.jsonl`，含思考正文、最终回答、输出 ID、种子、请求 ID、停止原因和评分。性能另存 `workload.json`、含预热记录的 `sse.jsonl`，汇总包含三轮吞吐、延迟和推测计数。只在受限存储保留原始输出及日志，公开看板仅使用汇总值。显存峰值由 CI 设备采集器按卡每秒采样，任务前后快照不能代替峰值。
+
+**排障顺序**　先确认读取的是哪套 `build/site` 和库，再查端口、显存、模型与数据指纹。缺思考字段或模板长度漂移时核对原生解析器和 tokenizer。性能数据无效时查图重放、前缀和异步是否误开、是否混入其他请求。若服务异常结束，检查本任务的 PID 和后代，避免误停同机其他服务。不要为跳过检查而修改散列、降低题数或更改采样。
+
+### 6.1 本版交接验证范围
+
+| 已检查 | 结果 |
+|---|---|
+| 引擎、插件与基础服务 | 固定引擎和迁移后的插件已构建 wheel。使用系统完整库在四张 TYD 上通过 4K 冒烟，检查了 worker、健康接口和回复，退出后四卡使用量归零 |
+| 数据与评分 | 校验 51 个模型运行文件及 GPQA 压缩包和 CSV。离线回放原 198 份响应，重新计算提示、输入预算和判分，结果为 172 正确、18 选错、8 截断 |
+| 性能 | 使用历史 9 组 SSE 计时记录复算，吞吐中位数、TTFT P95、TPOT P50 与历史报告一致。另用模拟 SSE 检查并发客户端和回归告警 |
+| 仍需 CI 首跑确认 | 团队算子分支完整库与该镜像的组合、64K 完整重新生成、9 组正式性能重测。完成前分开保留第一轮原始结果和历史参照 |
+
+## 7. 可执行脚本全文
+
+每段上方的文件标记用于第 2 节自动提取。`prepare.sh` 完成代码获取和构建，`materials.py` 准备输入，`ci.py` 统一启动和监督，`serve.py` 与 `chat_parser.py` 处理服务退出和解析器注册，`gpqa.py` 与 `perf.py` 分别执行评测，`compare.py` 执行回归判定。无需另下载测试脚本。
+
+### 7.1 `prepare.sh`
+
+<!-- file: prepare.sh -->
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+: "${MODEL:?point MODEL at the trusted Qwen4 checkpoint}"
+: "${LANE:=team}"
+case "$LANE" in team|system|ref) ;; *) exit 2;; esac
+export LANE
+mkdir build
+BR=qingluo_feat_qwen4_261221
+checkout() {
+    local repo=$1 branch=$2 rev=$3
+    git clone --single-branch --branch "$branch" "git@github.com:ChipLTech/$repo.git" "$repo"
+    if [[ "$rev" != tip ]]; then
+        git -C "$repo" checkout --detach "$rev"
+        test "$(git -C "$repo" rev-parse HEAD)" = "$rev"
+    fi
+    printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)" >>build/revisions
+}
+checkout vllm main d9af2e9ffaf306ccaeaa501430009634eeb9ed96
+checkout vllm-cl "$BR" "${PLUGIN_REV:-c147fa649bfcdf71f36babbbdb5ed3086cccfeaa}"
+checkout DLC_Custom_Kernel "$BR" "${KERNEL_REV:-d3227e7a5103dee6be61edcc9901a572c39fdf35}"
+unset PYTHONPATH LD_PRELOAD DLC_KERNEL_MAKE_FILTER DLC_KERNEL_FILTER
+export DLC_TPU_VERSION=2 MAX_JOBS=${MAX_JOBS:-8}
+out="$PWD/build"
+mkdir "$out/wheels"
+# The CI environment already contains the matching Python and DLC dependencies.
+( cd vllm
+  VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.1rc0+dlc VLLM_SKIP_VERSION_SUFFIX=1 \
+    python setup.py bdist_wheel --dist-dir "$out/wheels" )
+( cd vllm-cl
+  export SETUPTOOLS_SCM_PRETEND_VERSION="0.30.1rc0+dlc.qwen4.$(git rev-parse --short HEAD)"
+  VLLM_DLC_MODE=legacy CMAKE_BUILD_TYPE=Release COMPILE_CUSTOM_KERNELS=1 \
+    python setup.py bdist_wheel --dist-dir "$out/wheels" )
+python -m pip install --no-index --no-deps --target "$out/site" "$out"/wheels/*.whl
+sha256sum build/wheels/*.whl >build/wheels.sha256
+if [[ "$LANE" == team ]]; then
+    : "${LLVM_PATH:?set LLVM_PATH to the DLC LLVM tree}"
+    export LLVM_PATH
+    cmake -S DLC_Custom_Kernel -B "$out/kernels" -G Ninja \
+      -DBUILD_TARGET=LIB -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$out/prefix"
+    ninja -C "$out/kernels" -j "$MAX_JOBS" custom_dlc_perf_lib
+    python DLC_Custom_Kernel/tools/qwen4/build_binding.py "$out/binding"
+    test -s "$out/kernels/dlc_src/libcustom_dlc_perf_lib.so"
+    test -s "$out/binding/qwen4_hc.so"
+fi
+printf '%s\n' "$LANE" >build/lane
+python materials.py
+```
+
+### 7.2 `materials.py`
+
+<!-- file: materials.py -->
+```python
+"""Prepare and check the public GPQA distribution and trusted checkpoint."""
+import hashlib, json, os, subprocess, zipfile
+from pathlib import Path
+
+def sha(p):
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+if __name__ == "__main__":
+    b = Path("build")
+    pack = Path("dataset.zip")
+    if not pack.exists():
+        url = "https://raw.githubusercontent.com/idavidrein/gpqa/56686c06f5e19865c153de0fdb11be3890014df7/dataset.zip"
+        subprocess.run(["curl", "-fLSs", "--retry", "3", "--max-time", "180",
+                        url, "-o", "dataset.part"], check=True)
+        Path("dataset.part").replace(pack)
+    check(sha(pack) == "461ae7329f15a3e35f8184d2dac24b990f34fdf12f366ca4062d8e6638cd08dc", "GPQA ZIP")
+    with zipfile.ZipFile(pack) as z:
+        csv = z.read("dataset/gpqa_diamond.csv", pwd=b"deserted-untie-orchid")
+    check(hashlib.sha256(csv).hexdigest() == "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305", "GPQA CSV")
+    (b / "diamond.csv").write_bytes(csv)
+    model = Path(os.environ["MODEL"]).resolve(strict=True)
+    files = """config.json configuration.json encoding_qwen4.py generation_config.json
+    model.safetensors.index.json preprocessor_config.json processing_qwen4.py
+    processor_config.json qwen4_detector.py tiktoken.model tokenization_qwen4.py
+    tokenizer-compat/chat_template.jinja tokenizer-compat/merges.txt
+    tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json
+    tokenizer-compat/vocab.json tokenizer_config.json video_preprocessor_config.json""".split()
+    files += [f"model-{n:05}-of-00033.safetensors" for n in range(1, 34)]
+    hashes = {s: sha(model / s) for s in files}
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    check(digest == "9f5ace02f4aad7b5c19d402aa482bdc446af19c5e9476e164646b6283e08ee4a", "model differs from approved snapshot")
+    (b / "model.json").write_text(json.dumps(dict(path=str(model), digest=digest, files=hashes)))
+    print("Model and GPQA verified", digest)
+```
+
+### 7.3 `ci.py`
+
+<!-- file: ci.py -->
+```python
+import argparse, fcntl, json, os, re, signal, socket, subprocess, sys, time
+from pathlib import Path
+import psutil, requests
+import gpqa, perf
+from materials import check, sha
+from gpqa import put
+
+ROOT = Path(__file__).resolve().parent
+BUILD = ROOT/"build"
+NAME = "Qwen4-35B-A3B"
+KNAME = "libcustom_dlc_perf_lib.so"
+KSHA = "4a66514d4f15ea7f247acb8eb117f369a820f80c220c438d04cdaed3d89d423a"
+HSHA = "269ee5cfd3b4a1c88514e33b2ca44fc1fb4efbedc42c8522701db6f0a5a5f72b"
+BAD = re.compile(r"device[- ]side assert|device assertion|illegal memory access|"
+                 r"EngineDeadError|EngineCore encountered a fatal error|"
+                 r"non[- ]finite (?:logits|logprobs)|NaN (?:detected|in logits)", re.I)
+
+def make_job(job, mode, c, port, cards):
+    lane = (BUILD/"lane").read_text().strip()
+    check(lane in ("team","system","ref"),"lane")
+    check(lane!="system" or mode=="target","system only checks the ordinary graph")
+    model = json.loads((BUILD/"model.json").read_text())
+    check(Path(model["path"]).is_dir(),"model mount")
+    chat = job!="perf"
+    depth = 3 if mode=="mtp3" else 0
+    context = 65536 if job=="gpqa" else 4096
+    opt = mode!="target"
+    site = BUILD/"site"
+    kernel = Path(os.getenv("SYSTEM_KERNEL_DIR","/usr/local/chipltech/synapse/lib"))
+    binding = None
+    if lane=="team":
+        kernel = BUILD/"kernels/dlc_src"
+        if opt:
+            binding = BUILD/"binding/qwen4_hc.so"
+    if lane=="ref" and opt:
+        kernel = Path(os.environ["REF_NATIVE"]).resolve()
+        binding = kernel/"qwen4_hc.so"
+        check(sha(kernel/KNAME)==KSHA and sha(binding)==HSHA, "unapproved ref binaries")
+    kernel = kernel.resolve()
+    if lane=="ref" and not opt:
+        check(sha(kernel/KNAME)=="aa2e27fe5416abe2a79319c3abc69ef49b859a339325dcea9e75c2bc2d08c941","ref system library")
+    env = {k:v for k,v in os.environ.items() if not k.startswith(
+           ("QWEN4_","VLLM_","DLC_","DLCCL_","PYTORCH_DLC_","Q_"))
+           and k not in ("LD_PRELOAD","PYTHONPATH")}
+    flags = dict(DLC_VISIBLE_DEVICES=cards, DLC_TPU_VERSION="2", DLC_SYN_USE_SIM="0",
+        DLC_SKIP_VERSION_CHECK="0", DLCCL_ALGO="Ring", DLC_SYN_COPY_ASYNC="O3",
+        DLC_SYN_GRAPH_CACHE="1", CUSTOM_KERNEL_PATH=str(kernel),
+        VLLM_PLUGINS="dlc,dlc_patches", VLLM_DLC_MODE="legacy", VLLM_USE_V2_MODEL_RUNNER="0",
+        VLLM_WORKER_MULTIPROC_METHOD="spawn", VLLM_ENABLE_V1_MULTIPROCESSING="1",
+        HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="4",
+        TVM_FFI_DISABLE_TORCH_C_DLPACK="1",
+        OPENBLAS_NUM_THREADS="1", PYTHONPATH=str(site), QWEN4_GRAPH_STATS="0",
+        PYTHONDONTWRITEBYTECODE="1", Q_NATIVE_CHAT=str(int(chat)),
+        LD_LIBRARY_PATH=str(kernel)+":"+os.environ["LD_LIBRARY_PATH"])
+    if opt:
+        flags.update(QWEN4_HC_BINDING=str(binding),QWEN4_HC_MIX_LIMIT="1024",
+                     QWEN4_HC_INJECT_LIMIT="256",QWEN4_FUSED_GREEDY="1",
+                     QWEN4_DEFER_QSA="1",QWEN4_SPARSE_GRAPH="1",
+                     QWEN4_BATCHED_QSA="1",QWEN4_TILE_GATHER="1")
+        if lane=="ref":
+            flags["QWEN4_FIXED_MOE"]="1"
+        if chat or c<4:
+            flags["QWEN4_RESUME_PROMPT"]="1"
+    if depth:
+        for k in ("VERIFY_GRAPH","DRAFT_GRAPH","PROPOSER_GRAPH","COMPACT_GRAPH",
+                  "DEFER_DRAFT","STATIC_INDICES"):
+            flags["QWEN4_"+k]="1"
+        if lane=="ref":
+            flags.update(QWEN4_MIXED_PROPOSALS="1", QWEN4_COMPACT_SPARSE_DRAFT="1")
+    if job=="gpqa":
+        flags["QWEN4_SPARSE_GRAPH_MAX"]="65536"
+    args=[sys.executable,"-B",str(ROOT/"serve.py"),"serve",model["path"],
+          "--served-model-name",NAME,"--host","127.0.0.1","--port",str(port),
+          "--tensor-parallel-size","4","--dtype","bfloat16","--max-model-len",str(context),
+          "--max-num-batched-tokens","512","--max-num-seqs","4","--block-size","256",
+          "--no-enable-prefix-caching","--mamba-ssm-cache-dtype","bfloat16",
+          "--gpu-memory-utilization","0.8","--trust-remote-code","--chat-template-content-format","string",
+          "--kernel-config",'{"enable_jit_warmup":false}',"--shutdown-timeout","20"]
+    if chat:
+        args+=["--enable-auto-tool-choice","--tool-call-parser","qwen4_tyd",
+               "--reasoning-parser","qwen4_tyd","--reasoning-parser-plugin",str(ROOT/"chat_parser.py")]
+    if depth:
+        args+=["--speculative-config",json.dumps(dict(method="mtp",num_speculative_tokens=depth,
+                                                     disable_padded_drafter_batch=not chat))]
+    args+=["--async-scheduling" if chat and depth else "--no-async-scheduling",
+           "--compilation-config",json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY",
+            cudagraph_capture_sizes=[i*(depth+1) for i in range(1,5)],custom_ops=["none"]))]
+    files=[kernel/KNAME,*sorted((BUILD/"wheels").glob("*.whl")),
+           *sorted(ROOT.glob("*.py")),BUILD/"diamond.csv"]
+    if binding:
+        files.append(binding)
+    check(len(list((BUILD/"wheels").glob("*.whl")))==2,"wheels")
+    check((site/"vllm_cl/qwen4/text.py").is_file() and (site/"vllm/__init__.py").is_file(),"site")
+    meta=dict(lane=lane,job=job,mode=mode,concurrency=c,depth=depth,context=context,
+              model=model["digest"],args=args,flags=flags,files={str(f):sha(f) for f in files},
+              revisions=(BUILD/"revisions").read_text())
+    return args,{**env,**flags},meta
+
+def workers(pid,meta):
+    expected = {KNAME:Path(meta["flags"]["CUSTOM_KERNEL_PATH"])/KNAME}
+    if "QWEN4_HC_BINDING" in meta["flags"]:
+        expected["qwen4_hc.so"]=Path(meta["flags"]["QWEN4_HC_BINDING"])
+    found=[]
+    for child in psutil.Process(pid).children(recursive=True):
+        try:
+            paths={p.path for p in child.memory_maps(grouped=True) if p.path.startswith("/")}
+        except psutil.NoSuchProcess:
+            continue
+        if not any(Path(x).name==KNAME for x in paths):
+            continue
+        for name,want in expected.items():
+            check({Path(x).resolve() for x in paths if Path(x).name==name}=={want.resolve()}, name)
+        used=[x for x in paths if Path(x).name in (*expected,"libtorch_dlc.so","libc10_dlc.so",
+            "libsynapse_core.so","libdlc_runtime.so","libhl-thunk.so","libdlccl.so")
+            or Path(x).name.startswith("vllm_cl_C.")]
+        check(any(Path(x).name.startswith("vllm_cl_C.") and
+                  Path(x).is_relative_to(BUILD/"site") for x in used),"wrong plugin .so")
+        found.append((child.pid,sorted(used)))
+    check(len(found)==4,"expected four workers with kernel library")
+    return dict(pids=[p for p,u in found],libraries={x:sha(Path(x)) for x in
+                sorted({x for _,used in found for x in used})})
+
+def stop(p):
+    # Wait for the server to drain. Resource trackers can outlive it briefly.
+    def live():
+        result=[]
+        for proc in psutil.process_iter(["pid","status"]):
+            try:
+                if os.getsid(proc.pid)==p.pid and proc.status()!=psutil.STATUS_ZOMBIE:
+                    result.append(proc)
+            except (ProcessLookupError,psutil.NoSuchProcess):
+                pass
+        return result
+    if p.poll() is None:
+        p.terminate()
+    try:
+        code=p.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        code=None
+    for _ in range(30):
+        if not live():
+            return code
+        time.sleep(1)
+    for proc in live():
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    time.sleep(5)
+    for proc in live():
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+    p.wait(timeout=20)
+    raise RuntimeError("service session did not drain")
+
+def validate_graph(log,c,depth):
+    check(re.search(fr"Qwen4 graph replay {c*(depth+1)} [1-9]\d* live {c}\b",log),
+          "no full batch target replay")
+    if depth:
+        check(re.search(fr"Qwen4 proposer replay \d+ {c} {depth} [1-9]\d*",log),
+              "no full batch proposal replay")
+
+def execute(a):
+    os.chdir(ROOT)
+    os.umask(0o077)
+    os.environ.update(no_proxy="127.0.0.1,localhost", NO_PROXY="127.0.0.1,localhost")
+    cards=os.getenv("CARDS","0,1,2,3")
+    check(re.fullmatch(r"\d+,\d+,\d+,\d+",cards) and len(set(map(int,cards.split(","))))==4,"four cards")
+    mode=a.mode or ("mtp3" if a.job=="gpqa" else "target")
+    check(a.job=="perf" or (a.c==1 and mode==("mtp3" if a.job=="gpqa" else "target")), "invalid mode")
+    check(a.job!="perf" or a.mode, "specify --mode for perf")
+    args,env,meta=make_job(a.job,mode,a.c,a.port,cards)
+    if a.serve_only:
+        os.execve(args[0],args,env)
+    if a.dry_run:
+        print(json.dumps(meta,indent=2))
+        return
+    folder=a.output.resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    lock=(folder/"lock").open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    path=folder/"manifest.json"
+    if path.exists():
+        check(a.job=="gpqa" and json.loads(path.read_text())==meta
+              and not (folder/"summary.json").exists(),"different or finished job")
+    else:
+        check(set(folder.iterdir())=={folder/"lock"},"nonempty result directory")
+        put(path,meta)
+    log=folder/f"server-{time.time_ns()}.log"
+    url=f"http://127.0.0.1:{a.port}"
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1",a.port))
+        s.listen(1)
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    with log.open("xb") as out:
+        p=subprocess.Popen(args,env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            end=time.monotonic()+1200
+            while True:
+                check(p.poll() is None and time.monotonic()<end, "server start failed")
+                try:
+                    if requests.get(url+"/health",timeout=5).status_code==200:
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(3)
+            models=requests.get(url+"/v1/models",timeout=15)
+            models.raise_for_status()
+            check(any(x["id"]==NAME and x.get("max_model_len")==meta["context"]
+                      for x in models.json()["data"]),"model or context")
+            runtime=workers(p.pid,meta)
+            prior=folder/"workers.json"
+            if prior.exists():
+                check(runtime["libraries"]==json.loads(prior.read_text())["libraries"],"changed libraries")
+            put(prior,runtime)
+            print("ready",url,flush=True)
+            if a.job=="gpqa":
+                result=gpqa.evaluate(folder,url,NAME)
+            elif a.job=="perf":
+                result=perf.run(folder,url,NAME,a.c,meta["depth"])
+            else:
+                response=requests.post(url+"/v1/chat/completions",json=dict(model=NAME,
+                    messages=[dict(role="user",content="Return just the number 1+1.")],
+                    temperature=0,max_tokens=64,chat_template_kwargs=dict(reasoning_effort="off")),
+                    timeout=300)
+                response.raise_for_status()
+                result=response.json()
+                put(folder/"smoke.json",result)
+                answer=result["choices"][0]["message"]["content"]
+                check(re.search(r"\b2\b",answer) and not re.search(r"[!！]{5}|\ufffd",answer),"smoke output")
+                result=dict(smoke=True)
+            check(p.poll() is None and requests.get(url+"/health",timeout=10).status_code==200,"lost server")
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            code=stop(p)
+    text=log.read_text(errors="replace")
+    clean = "all workers exited gracefully" in text
+    drained = "MPClient: complete" in text and "Application shutdown complete" in text
+    check(code in (0,-signal.SIGTERM) and (clean or drained) and not BAD.search(text),
+          f"server error, inspect {log}")
+    result["worker_grace_warning"] = not clean
+    with socket.socket() as probe:
+        check(probe.connect_ex(("127.0.0.1",a.port)) != 0, "port still busy")
+    if a.job=="perf":
+        validate_graph(text,a.c,meta["depth"])
+    result.update(job=a.job,mode=mode,concurrency=a.c,lane=meta["lane"])
+    put(folder/"summary.json",result)
+    print(json.dumps(result))
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("job",choices=["smoke","gpqa","perf"])
+    p.add_argument("output",type=Path)
+    p.add_argument("--mode",choices=["target","fast","mtp3"])
+    p.add_argument("--c",type=int,choices=[1,2,4],default=1)
+    p.add_argument("--port",type=int,default=19175)
+    run=p.add_mutually_exclusive_group()
+    run.add_argument("--dry-run",action="store_true")
+    run.add_argument("--serve-only",action="store_true")
+    execute(p.parse_args())
+```
+
+### 7.4 `serve.py`
+
+<!-- file: serve.py -->
+```python
+"""Run the loopback API. Stop the idle output reader before closing IPC."""
+
+from functools import wraps
+
+
+def before_shutdown(original, cancel):
+    @wraps(original)
+    def shutdown(client, timeout=None):
+        # Once all requests have drained the output reader can stop.
+        # The stock drain path tears IPC down before cancelling
+        # the reader, which can report EngineDeadError after a clean worker exit.
+        # Never cancel an output reader needed to drain an active request.
+        handler = getattr(client, "output_handler", None)
+        if (
+            timeout is not None
+            and timeout > 0
+            and handler is not None
+            and not handler.done()
+            and client.get_num_unfinished_requests() == 0
+        ):
+            cancel(handler)
+            print("Qwen4 idle output reader cancelled before shutdown", flush=True)
+        return original(client, timeout=timeout)
+
+    return shutdown
+
+
+if __name__ == "__main__":
+    import os
+
+    if os.getenv("Q_NATIVE_CHAT") == "1":
+        from vllm_cl.qwen4.native_chat import install
+
+        install()
+
+    from vllm.entrypoints.cli.main import main
+    from vllm.utils.async_utils import cancel_task_threadsafe
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    AsyncLLM.shutdown = before_shutdown(AsyncLLM.shutdown, cancel_task_threadsafe)
+    main()
+```
+
+### 7.5 `chat_parser.py`
+
+<!-- file: chat_parser.py -->
+```python
+"""vLLM imports this opt-in plugin in both the API process and EngineCore."""
+
+from vllm_cl.qwen4.native_chat import install
+
+install()
+```
+
+### 7.6 `gpqa.py`
+
+<!-- file: gpqa.py -->
+```python
+import hashlib, json, csv, random, re, time, math
+from pathlib import Path
+import requests
+from materials import check, sha as digest
+
+DIAMOND_SHA256 = "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305"
+CHOICES = ("A", "B", "C", "D")
+FINAL = re.compile(r"(?im)\bFINAL\s*[:：]\s*([ABCD])\b")
+
+# Qwen/Qwen4-35B-A3B model card, API Usage, Thinking Mode.
+THINKING_SAMPLING = {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+}
+TEMPLATE = {"reasoning_effort": "high", "preserve_thinking": True}
+CAPTURE = {"include_reasoning": True, "return_token_ids": True}
+DEFAULT_SAMPLING_SEED = 20261218
+
+
+def load_cases(path, seed):
+    if digest(path) != DIAMOND_SHA256:
+        raise ValueError("unexpected GPQA Diamond CSV checksum")
+    with path.open(encoding="utf-8", newline="") as fp:
+        rows = list(csv.DictReader(fp))
+    if len(rows) != 198:
+        raise ValueError(f"GPQA Diamond must contain 198 rows, found {len(rows)}")
+    if len({r["Record ID"] for r in rows}) != len(rows):
+        raise ValueError("duplicate record ID")
+    cases = []
+    for index, row in enumerate(rows):
+        correct = row["Correct Answer"].strip()
+        original = [
+            correct,
+            row["Incorrect Answer 1"].strip(),
+            row["Incorrect Answer 2"].strip(),
+            row["Incorrect Answer 3"].strip(),
+        ]
+        # Two source rows have duplicate distractors. Preserve their positions.
+        if not all(original) or correct in original[1:] or not row["Question"].strip():
+            raise ValueError(f"invalid choices at row {index}")
+        order = list(range(4))
+        random.Random(seed + index).shuffle(order)
+        choices = [original[i] for i in order]
+        answer = CHOICES[order.index(0)]
+        cases.append(
+            {
+                "index": index,
+                "record_id": row["Record ID"],
+                "domain": row["High-level domain"],
+                "subdomain": row["Subdomain"],
+                "question": row["Question"].strip(),
+                "choices": dict(zip(CHOICES, choices, strict=True)),
+                "answer": answer,
+            }
+        )
+    return cases
+
+
+def prompt(case):
+    options = "\n".join(f"{key}. {value}" for key, value in case["choices"].items())
+    return (
+        "Answer the following graduate-level multiple-choice question. "
+        "Reason carefully and use only the information in the question. "
+        "On the final line, output exactly `FINAL: A`, `FINAL: B`, `FINAL: C`, "
+        "or `FINAL: D`. Do not put anything after that line.\n\n"
+        f"Question:\n{case['question']}\n\nChoices:\n{options}"
+    )
+
+
+def parse_answer(text):
+    matches = FINAL.findall(text)
+    return matches[-1] if matches else None
+
+
+def endpoint(url, path):
+    base = url.rstrip("/").removesuffix("/v1")
+    return base + path
+
+
+def chat_input(model, text):
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": text}],
+        "chat_template_kwargs": dict(TEMPLATE),
+    }
+
+
+def request(session, url, model, text, max_tokens, *, seed=DEFAULT_SAMPLING_SEED):
+    response = session.post(
+        endpoint(url, "/v1/chat/completions"),
+        json={
+            **chat_input(model, text),
+            **THINKING_SAMPLING,
+            **CAPTURE,
+            "seed": seed,
+            "max_tokens": max_tokens,
+            "stream": False,
+        },
+        timeout=(10, max(600, max_tokens / 5)),
+    )
+    response.raise_for_status()
+    data = response.json()
+    (choice,) = data["choices"]
+    message = choice["message"]
+    content = message.get("content") or ""
+    return {
+        "content": content,
+        "reasoning": message.get("reasoning") or message.get("reasoning_content"),
+        "token_ids": choice.get("token_ids"),
+        "seed": seed,
+        "finish_reason": choice.get("finish_reason"),
+        "usage": data.get("usage"),
+        "id": data.get("id"),
+    }
+
+
+def identity(case):
+    return {
+        **{k: case[k] for k in ("index", "record_id", "domain", "subdomain", "answer")},
+        "prompt_sha256": hashlib.sha256(prompt(case).encode()).hexdigest(),
+    }
+
+
+def check_response(result, max_tokens, expected_prompt=None, *, expected_seed=None):
+    content = result["content"]
+    if not isinstance(content, str) or re.search(r"[!！]{5}|\ufffd", content):
+        raise ValueError("abnormal generated text")
+    usage = result["usage"]
+    if expected_prompt is not None and usage["prompt_tokens"] != expected_prompt:
+        raise ValueError("prompt length mismatch")
+    if (
+        not 0 < usage["completion_tokens"] <= max_tokens
+        or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]
+    ):
+        raise ValueError("inconsistent token counts")
+    if result["finish_reason"] not in ("stop", "length"):
+        raise ValueError("unexpected stop reason")
+    if expected_seed is not None:
+        if result.get("seed") != expected_seed:
+            raise ValueError("sampling seed mismatch")
+        reasoning = result.get("reasoning")
+        count = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if count is not None and not 0 <= count <= usage["completion_tokens"]:
+            raise ValueError("invalid reasoning token count")
+        if not reasoning and count != 0:
+            raise ValueError("missing reasoning text, check the native chat parser")
+        if reasoning is not None and (
+            not isinstance(reasoning, str) or re.search(r"[!！]{5}|\ufffd", reasoning)
+        ):
+            raise ValueError("abnormal reasoning text")
+        ids = result.get("token_ids")
+        if (
+            not isinstance(ids, list) or len(ids) != usage["completion_tokens"]
+        ):
+            raise ValueError("incomplete output token IDs")
+
+
+
+def put(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2))
+    tmp.replace(path)
+
+def signature(x):
+    return hashlib.sha256(json.dumps(x).encode()).hexdigest()
+
+def score(rows):
+    n = len(rows)
+    check(n == 198 and [r["index"] for r in rows] == list(range(198)), "missing rows")
+    check(len({r["response"]["id"] for r in rows}) == n, "duplicate response ID")
+    k = sum(r["correct"] for r in rows)
+    valid = sum(r["predicted"] in CHOICES for r in rows)
+    trunc = sum(r["response"]["finish_reason"] == "length" and
+                r["predicted"] is None for r in rows)
+    z = 1.95996398454
+    p = k/n
+    delta = z*math.sqrt(p*(1-p)/n+z*z/(4*n*n))
+    return dict(rows=n, correct=k, accuracy=p, errors=0, valid_answers=valid,
+                wrong_choice=valid-k, truncated_no_final=trunc, other_no_final=n-valid-trunc,
+                length_stops=sum(r["response"]["finish_reason"]=="length" for r in rows),
+                generated_tokens=sum(r["response"]["usage"]["completion_tokens"] for r in rows),
+                reasoning_tokens=sum((r["response"]["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens",0) for r in rows),
+                wilson95=[(p+z*z/(2*n)+t*delta)/(1+z*z/n) for t in (-1,1)])
+
+def evaluate(folder, url, model):
+    cases = load_cases(Path("build/diamond.csv"), DEFAULT_SAMPLING_SEED)
+    check(signature([identity(x)["prompt_sha256"] for x in cases]) ==
+          "8968c79ad7f9d1b6d4675add6b3b7968f077fc76eda8d1bf2b2253cf1ff5a2f9", "prompt drift")
+    rows, sizes = [], []
+    with requests.Session() as client:
+        client.trust_env = False
+        for x in cases:
+            reply = client.post(url+"/tokenize", json={**chat_input(model,prompt(x)),
+                                "add_generation_prompt":True}, timeout=(10,60))
+            reply.raise_for_status()
+            obj = reply.json()
+            check(obj["max_model_len"] == 65536 and 0 < obj["count"] < 65536, "capacity")
+            sizes.append(obj["count"])
+        check(signature(sizes) == "095f28a374ad53215276af5a8c68e5025b3fe3a0435c6d68fad7b25fa8693a6a",
+              "tokenizer or chat template drift")
+        put(folder/"input_lengths.json", sizes)
+        for i, (case,n) in enumerate(zip(cases,sizes,strict=True)):
+            dest = folder/f"{i:03}.json"
+            limit, seed = 65536-n, DEFAULT_SAMPLING_SEED+i
+            if dest.exists():
+                row = json.loads(dest.read_text())
+                check(all(row[k]==v for k,v in identity(case).items()) and
+                      row["error"] is None and row["max_tokens"]==limit, "resume mismatch")
+                result = row["response"]
+            else:
+                print("request", i, limit, flush=True)
+                start = time.monotonic()
+                result = request(client,url,model,prompt(case),limit,seed=seed)
+                row = {**identity(case),"response":result, "error":None,
+                       "max_tokens":limit, "elapsed_s":round(time.monotonic()-start,3)}
+            check_response(result, limit, n, expected_seed=seed)
+            check(bool(result["id"]) and (result["finish_reason"]!="length" or
+                  result["usage"]["total_tokens"]==65536), "invalid response or early truncation")
+            pred = parse_answer(result["content"])
+            grading = dict(output=result["content"], predicted=pred, correct=pred==case["answer"])
+            if dest.exists():
+                check(all(row[k]==v for k,v in grading.items()), "score mismatch")
+            else:
+                row.update(grading)
+                put(dest, row)
+            rows.append(row)
+    result = score(rows)
+    with (folder/"records.jsonl").open("w") as out:
+        for row in rows:
+            print(json.dumps(row,ensure_ascii=False,allow_nan=False), file=out)
+    return result
+```
+
+### 7.7 `perf.py`
+
+<!-- file: perf.py -->
+```python
+"""Client-side, fixed-output SSE benchmarks. Preserve individual event timings."""
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
+
+
+def spec_totals(text):
+    counts = {}
+    for line in text.splitlines():
+        for name in ("drafts", "draft_tokens", "accepted_tokens"):
+            if line.startswith(f"vllm:spec_decode_num_{name}_total" + "{"):
+                counts[name] = counts.get(name, 0) + int(float(line.split()[-1]))
+    if set(counts) != {"drafts", "draft_tokens", "accepted_tokens"}:
+        raise RuntimeError("missing speculative decoding counters")
+    return counts
+
+
+def get_totals(url):
+    reply = requests.get(url + "/metrics", timeout=10)
+    reply.raise_for_status()
+    return spec_totals(reply.text)
+
+
+def check_output(root, n, tokens, chunks):
+    text = "".join(chunks)
+    if "!!!!!" in text.replace("！", "!"):
+        with (root / "abnormal.jsonl").open("a") as f:
+            print(json.dumps({"n": n, "tokens": tokens, "text": text}), file=f)
+        raise RuntimeError("abnormal exclamation sequence in SSE result")
+
+
+import numpy as np
+from statistics import median
+from materials import check
+from gpqa import put
+
+IDS = ([248045,8678,198,24342,286,4879,369,716,310,974,13,248046,198,248045,846,198,2014,4202,369,50245]
+       + [13,1473,4202,369,50245]*22)[:128]
+
+def run(root, url, model, c, depth):
+    steps, reps, rounds, warm, n = 128, 32, 3, 5, 128
+    ids = IDS
+    put(root/"workload.json", dict(ids=ids, output=steps, reps=reps, rounds=rounds, warm=warm, c=c, depth=depth))
+    def request(n, gate):
+        body = {
+            "model": model,
+            "prompt": ids[:n],
+            "temperature": 0,
+            "max_tokens": steps,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "ignore_eos": True,
+            "return_token_ids": True,
+        }
+        gate.wait(timeout=10)
+        started = time.perf_counter()
+        timestamps = []
+        chunks = []
+        tokens = []
+        usage = None
+        done = False
+        with requests.post(
+            url + "/v1/completions", json=body, stream=True, timeout=240
+        ) as response:
+            if response.status_code != 200:
+                raise ValueError(response.text[:600])
+            for event in response.iter_lines(chunk_size=1):
+                if not event.startswith(b"data: "):
+                    continue
+                if event == b"data: [DONE]":
+                    done = True
+                    break
+                obj = json.loads(event[6:])
+                now = time.perf_counter()
+                if obj.get("usage"):
+                    usage = obj["usage"]
+                for choice in obj.get("choices", []):
+                    chunks.append(choice.get("text") or "")
+                    new = choice.get("token_ids") or []
+                    tokens.extend(new)
+                    timestamps.extend([now] * len(new))
+        end = time.perf_counter()
+        check_output(root, n, tokens, chunks)
+        if not done or len(tokens) != steps or usage["completion_tokens"] != steps or usage["prompt_tokens"] != n:
+            raise RuntimeError((done, len(tokens), usage))
+        return {
+            "start": started,
+            "end": end,
+            "first": timestamps[0],
+            "last": timestamps[-1],
+            "ttft": timestamps[0] - started,
+            "tpot": (timestamps[-1] - timestamps[0]) / (steps - 1),
+            "e2e": end - started,
+            "count": len(tokens),
+            "tokens": tokens,
+        }
+
+    batches = []
+    with ThreadPoolExecutor(c) as pool, (root/"sse.jsonl").open("x") as out:
+        for i in range(-warm, rounds*reps//c):
+            if i == 0 and depth:
+                before = get_totals(url)
+            gate = threading.Barrier(c)
+            futures = [pool.submit(request,n,gate) for _ in range(c)]
+            rows = [f.result() for f in futures]
+            record = dict(n=n, parallel=c, round=i*c//reps, batch=i, rows=rows)
+            print(json.dumps(record), file=out, flush=True)
+            batches.append(record)
+    result = summarize(batches,c)
+    if depth:
+        after = get_totals(url)
+        delta = {k: after[k]-before[k] for k in before}
+        check(0 < delta["draft_tokens"] <= depth*delta["drafts"] and
+              0 <= delta["accepted_tokens"] <= delta["draft_tokens"],"MTP counters")
+        result.update(delta, acceptance=delta["accepted_tokens"]/delta["draft_tokens"])
+    return result
+
+def summarize(batches,c):
+    check([b["batch"] for b in batches]==list(range(-5,96//c)), "batch count")
+    check(all(b["parallel"]==c and b["n"]==128 and len(b["rows"])==c and
+              b["round"]==b["batch"]*c//32 for b in batches), "workload")
+    rates, samples = [], []
+    for j in range(3):
+        rows = [r for b in batches if b["round"]==j for r in b["rows"]]
+        check(len(rows)==32 and all(len(r["tokens"])==r["count"]==128 and
+              r["start"]<=r["first"]<=r["last"]<=r["end"] for r in rows),"incomplete SSE")
+        elapsed = max(r["end"] for r in rows)-min(r["start"] for r in rows)
+        rates.append(4096/elapsed)
+        samples.extend(rows)
+    result = dict(rounds_tok_s=rates, median_round_tok_s=median(rates),
+                  requests=len(samples), output_tokens=128*len(samples))
+    for k in ("ttft","tpot","e2e"):
+        for q in (50,95):
+            result[f"{k}_p{q}_ms"]=float(np.percentile([r[k] for r in samples],q))*1000
+    return result
+```
+
+### 7.8 `compare.py`
+
+<!-- file: compare.py -->
+```python
+"""Compare one completed cell against an explicitly approved reference cell."""
+import json, sys
+from pathlib import Path
+from materials import check
+
+def read(path):
+    return json.loads(path.read_text())
+
+def compare(old,new):
+    ref,now = [read(d/"summary.json") for d in (old,new)]
+    left,right = [read(d/"manifest.json") for d in (old,new)]
+    for k in ("lane","job","mode","concurrency","model","depth","context"):
+        check(left[k]==right[k], "incompatible comparison: "+k)
+    for k in ("DLC_VISIBLE_DEVICES","DLCCL_ALGO","QWEN4_FIXED_MOE","QWEN4_RESUME_PROMPT"):
+        check(left["flags"].get(k)==right["flags"].get(k),"different "+k)
+    for k in ("lane","job","mode","concurrency"):
+        check(ref[k]==now[k]==right[k],"wrong summary")
+    def protocol(m):
+        return {Path(k).name:v for k,v in m["files"].items()
+                if Path(k).suffix in (".py",".csv")}
+    check(protocol(left)==protocol(right),"client or data changed")
+    if now["job"]=="gpqa":
+        check(all(x["rows"]==198 and x["errors"]==0 for x in (ref,now)), "incomplete")
+        delta=now["correct"]-ref["correct"]
+        trunc=now["truncated_no_final"]-ref["truncated_no_final"]
+        print(json.dumps(dict(correct_delta=delta,truncated_delta=trunc)))
+        return delta<0 or trunc>0
+    check(now["job"]=="perf" and read(old/"workload.json")==read(new/"workload.json"),"workload")
+    rates={k:now[k]/ref[k]-1 for k in ("median_round_tok_s","ttft_p95_ms","tpot_p50_ms")}
+    print(json.dumps(rates))
+    return (rates["median_round_tok_s"] < -0.05 or rates["ttft_p95_ms"] > 0.05
+            or rates["tpot_p50_ms"] > 0.05)
+
+if __name__=="__main__":
+    raise SystemExit(2 if compare(Path(sys.argv[1]),Path(sys.argv[2])) else 0)
+```
