@@ -28,7 +28,7 @@ def test_sequencing_and_cleanup(tmp_path, monkeypatch, fail):
     monkeypatch.setattr(weekend, "JOB", tmp_path)
     steps = []
     log = tmp_path / "log"
-    log.write_text("all workers exited gracefully")
+    log.write_text("shutdown complete")
 
     def start(i, name, stack):
         steps.append(f"start{i}")

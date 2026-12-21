@@ -255,10 +255,8 @@ def supervise(pending):
                     stack.close()
                     del active[i]
                     print("Finished shard", i, "server exit", server.returncode)
-                    if (
-                        server.returncode
-                        or "all workers exited gracefully"
-                        not in log.read_text(errors="replace")
+                    if server.returncode or FAULT.search(
+                        log.read_text(errors="replace")
                     ):
                         raise RuntimeError(f"check shutdown in {log}")
             if active:
