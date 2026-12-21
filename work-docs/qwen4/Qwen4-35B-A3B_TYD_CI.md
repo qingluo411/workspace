@@ -6,7 +6,7 @@
 
 ## 1. 监控对象与任务安排
 
-**持续监控建议使用 `team`。** 首次接入先构建并运行四卡冒烟，再跑性能矩阵和完整 GPQA，评审后将该组结果固化为比较基线。各任务独占一组四卡，串行执行。以下频率和报警值为建议，可由 CI 团队调整。
+**当前镜像用 `ref` 做整模回归。** 预先挂载已验收的两项制品。没有制品时先用 `system` 做冒烟和普通图性能检查。团队分支 `team` 需要先解决第 1.3 节的兼容问题。 首次接入先构建并运行四卡冒烟，再跑性能矩阵和完整 GPQA，评审后将该组结果固化为比较基线。各任务独占一组四卡，串行执行。以下频率和报警值为建议，可由 CI 团队调整。
 
 | 任务 | 触发建议 | 固定工作量 | 成功依据 |
 |---|---|---|---|
@@ -29,9 +29,9 @@
 
 | `LANE` | 实际加载内容 | 用途 |
 |---|---|---|
-| `team` | 编译上述团队算子分支的**完整库**和可选 HC 绑定，优化档加载 HC。保持 `QWEN4_FIXED_MOE` 关闭 | 日常监控候选。首次需要建立本环境的基线 |
+| `team` | 编译上述团队算子分支的**完整库**和可选 HC 绑定，优化档加载 HC。保持 `QWEN4_FIXED_MOE` 关闭 | 先检查稀疏分发，再单独建立基线 |
 | `system` | 直接使用镜像中已安装的完整系统库，不加载独立 HC | 首次排查引擎和插件。仅支持 `smoke` 和 `perf --mode target` |
-| `ref` | `target` 用指定系统库，其他档位用已验收的 `inject02` 完整库及绑定并开启固定分界路径 | 复核历史优化配置。需要预先从团队制品管理系统挂载下表二进制，缺失时改在新目录使用 `team` |
+| `ref` | `target` 用指定系统库，其他档位用已验收的 `inject02` 完整库及绑定并开启固定分界路径 | 复核历史优化配置。需要挂载下表二进制。Git 源码分支不含制品 |
 
 固定专家分界优化在插件中有**整库散列白名单**。同一分支重编后散列可能改变。`team` 不修改白名单，保留常规验证隔离，未开启依赖固定分界的混合提议和稀疏草稿压紧优化。内核本身的分界逻辑仍按输入形状生效。新库经专项、真机和整模复核后，再由研发更新白名单并建立新的监控配置。禁止用只含四个算子的模拟器测试库启动整模。
 
@@ -42,6 +42,14 @@
 | `inject02/qwen4_hc.so` | `269ee5cfd3b4a1c88514e33b2ca44fc1fb4efbedc42c8522701db6f0a5a5f72b` |
 
 历史 GPQA 使用插件树 `6304bff66fa1a30f60619714f9916ae7c22a6902`，其运行源码与表中插件提交一致。历史性能使用 P25 树 `61b3a477549db524b288ee88a8e1a987a648ac41`。本文重建 wheel，`ref` 复用内核配方，仍需记录实际 wheel 散列。历史数字用于核对量级，不能跨环境设为硬门槛。
+
+### 1.3 已复现的稀疏注意力兼容问题
+
+本次 GPQA 实际加载的 `libtorch_dlc.so` 的 SHA-256 为 `52269b1567034f7356d51b9bf10fbebc60ebf33e081e0a5e57cac56c20a755af`。此绑定对 Qwen4 打包注意力（4 个本地查询头、宽度 512、索引宽度 2,176）按单次调用的查询行数选择内核。55 行用普通名称，56 和 512 行会请求 `custom_sparse_attention_kv_cache_nope_bf16_h4_topk2176_s16384`。行数与总上下文长度是不同的量。
+
+团队算子分支 `d3227e7a5103` 的 TYD 全量配置导出清单缺少该名称和别名。定向编译该形状全部四个变体后，模拟器在 4 行通过，56 和 512 行报 `unknown kernel name`。相同 56 行输入在历史完整库上通过。短请求、128/128 压测或仅重建 HC 和 MoE 都不足以发现此问题。原 198 题中第 128 题输入达 2,827 个 token，分块预填充有触发风险。
+
+`prepare.sh` 在 team 全量配置后检查上述已知组合，其他镜像仍需验证实际分派。建议先使用与团队库配套的 PyTorch 绑定或补齐兼容变体，验证 4、55、56、512 行和真实长文预填充，再放行团队组合。不要通过更改白名单、改名或跳过版本校验处理该问题。核对 `workers.json` 中的二进制指纹，单看 torch 版本号不足以确认兼容性。
 
 ## 2. 从单文件生成可执行脚本
 
@@ -84,12 +92,13 @@ python -m py_compile *.py
 set -euo pipefail
 export MODEL=/models/Qwen4-35B-A3B
 export CARDS=0,1,2,3
-export LANE=team
+export LANE=ref
+export REF_NATIVE=/artifacts/inject02
 export LLVM_PATH=/opt/dlc/LLVM
 export SYSTEM_KERNEL_DIR=/usr/local/chipltech/synapse/lib
 export LD_LIBRARY_PATH=/usr/local/chipltech/dlccl/lib:/usr/local/chipltech/simulator/lib:/usr/local/chipltech/synapse/lib:/usr/local/chipltech/kernel:/usr/local/chipltech/bluejay/build
-# 仅复核历史优化库时，在运行 prepare.sh 前改用以下设置
-# export LANE=ref REF_NATIVE=/artifacts/inject02
+# 仅做基础冒烟和普通图检查时，可在构建前改为 export LANE=system
+# 已解决第 1.3 节兼容问题，验证团队新库时可在构建前改为 export LANE=team
 python - <<'PY'
 import torch, transformers, requests, psutil, numpy, sys
 print(sys.version, torch.__version__, torch.version.git_version, transformers.__version__)
@@ -140,7 +149,7 @@ curl -fsS http://127.0.0.1:19175/metrics | grep 'spec_decode_num_' || true
 
 ## 4. GPQA Diamond 准确率
 
-在 `team` 或 `ref` 环境下运行，首次运行使用空目录。历史样本逐题耗时合计约 28.33 小时，来自两套独立四卡服务的合并结果。本方案在一套四卡服务上串行执行，建议初次预留 48–72 小时并允许续跑。按实际产能调整超时。
+在 `ref` 或已完成兼容验证的 `team` 环境下运行，首次运行使用空目录。历史样本逐题耗时合计约 28.33 小时，来自两套独立四卡服务的合并结果。本方案在一套四卡服务上串行执行，建议初次预留 48–72 小时并允许续跑。按实际产能调整超时。
 
 ```bash
 set -euo pipefail
@@ -206,7 +215,7 @@ MTP3 历史接受率依次为 46.30%、46.11%、42.01%。四并发时已有负�
 首次在新环境完成全矩阵后，人工检查版本、卡序、能力开关、输入协议和服务回收情况，将批准的 `results` 快照复制到只读制品区，后续挂载为 `BASELINE`。建议比较时固定机器型号、固件、镜像、运行库、输入和调度，仅改变待测版本。脚本校验配置和客户端指纹，版本、镜像及硬件变动需要 CI 看板额外分组。
 
 ```bash
-export BASELINE=/ci-artifacts/qwen4/approved/team
+export BASELINE=/ci-artifacts/qwen4/approved/ref
 python compare.py "$BASELINE/gpqa" results/gpqa
 # 性能比较按档分别执行，建议每档作为单独的 CI 比较步骤
 python compare.py "$BASELINE/mtp3-c4" results/mtp3-c4
@@ -232,7 +241,7 @@ python compare.py "$BASELINE/mtp3-c4" results/mtp3-c4
 | 引擎、插件与基础服务 | 固定引擎和迁移后的插件已构建 wheel。使用系统完整库在四张 TYD 上通过 4K 冒烟，检查了 worker、健康接口和回复，退出后四卡使用量归零 |
 | 数据与评分 | 校验 51 个模型运行文件及 GPQA 压缩包和 CSV。离线回放原 198 份响应，重新计算提示、输入预算和判分，结果为 172 正确、18 选错、8 截断 |
 | 性能 | 使用历史 9 组 SSE 计时记录复算，吞吐中位数、TTFT P95、TPOT P50 与历史报告一致。另用模拟 SSE 检查并发客户端和回归告警 |
-| 仍需 CI 首跑确认 | 团队算子分支完整库与该镜像的组合、64K 完整重新生成、9 组正式性能重测。完成前分开保留第一轮原始结果和历史参照 |
+| 仍需 CI 首跑确认 | 解决第 1.3 节的问题后验证团队算子分支完整库与配套镜像、64K 完整重新生成、9 组正式性能重测。完成前分开保留第一轮原始结果和历史参照 |
 
 ## 7. 可执行脚本全文
 
@@ -247,7 +256,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
 : "${MODEL:?point MODEL at the trusted Qwen4 checkpoint}"
-: "${LANE:=team}"
+: "${LANE:=ref}"
 case "$LANE" in team|system|ref) ;; *) exit 2;; esac
 export LANE
 mkdir build
@@ -283,6 +292,23 @@ if [[ "$LANE" == team ]]; then
     export LLVM_PATH
     cmake -S DLC_Custom_Kernel -B "$out/kernels" -G Ninja \
       -DBUILD_TARGET=LIB -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$out/prefix"
+    python - "$out/kernels/dlc_src/kernel_exports.json" <<'PY'
+import json, sys
+from pathlib import Path
+import torch
+from materials import sha
+
+manifest = json.loads(Path(sys.argv[1]).read_text())
+names = {key for row in manifest["exports"]
+         for key in [row["name"], *(row.get("aliases") or [])]}
+lib, = {Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+        if line.endswith("/libtorch_dlc.so")}
+digest = sha(lib)
+print("Loaded libtorch_dlc", lib, digest)
+required = "custom_sparse_attention_kv_cache_nope_bf16_h4_topk2176_s16384"
+if digest == "52269b1567034f7356d51b9bf10fbebc60ebf33e081e0a5e57cac56c20a755af" and required not in names:
+    raise SystemExit(f"Incompatible TYD kernel manifest: missing {required}. See section 1.3.")
+PY
     ninja -C "$out/kernels" -j "$MAX_JOBS" custom_dlc_perf_lib
     python DLC_Custom_Kernel/tools/qwen4/build_binding.py "$out/binding"
     test -s "$out/kernels/dlc_src/libcustom_dlc_perf_lib.so"
