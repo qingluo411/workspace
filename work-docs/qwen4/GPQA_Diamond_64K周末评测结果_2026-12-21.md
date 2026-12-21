@@ -92,3 +92,15 @@
 ## 当前判断
 
 本轮 64K 评测显示，Qwen4-35B-A3B 在官方推荐采样和更充足上下文下，已完成题目的准确率明显高于此前 2K 贪心轮。剩余 6 道题缺少模型输出，因此本轮应归档为 **部分完成的任务质量评测**。完整 198 题评测需要修复启动器的关闭判定后重新运行缺失题目，或者从新目录重新执行全量测试。
+
+## 归档
+
+本次评测已单独归档至 `data/qwen4-integration/archive/20261221-gpqa64-official-00/`。归档包含 309 个文件，约 69.9 MB，覆盖完整逐题记录、思考正文、生成 token ID、服务与 worker 日志、动态库清单、官方资料、数据集、wheel 元数据、私有算子清单和评测代码。
+
+- `ARCHIVE_README.md` 说明目录和复核方法
+- `SHA256SUMS` 已逐文件校验
+- `weekend/final/records.jsonl` 是最终 198 题逐题记录
+- `weekend/final/summary.json` 是最终汇总
+- `ARCHIVE_MANIFEST.json` 固定模型、引擎、插件、wheel、算子和数据集散列
+
+归档清单 SHA-256 为 `SHA256SUMS` 文件的最终散列，见 `ARCHIVE_MANIFEST.json`。
