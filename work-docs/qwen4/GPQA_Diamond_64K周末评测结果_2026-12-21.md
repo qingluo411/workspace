@@ -95,7 +95,7 @@
 
 ## 归档
 
-本次评测已单独归档至 `data/qwen4-integration/archive/20261221-gpqa64-official-00/`。归档包含 309 个文件，约 69.9 MB，覆盖完整逐题记录、思考正文、生成 token ID、服务与 worker 日志、动态库清单、官方资料、数据集、wheel 元数据、私有算子清单和评测代码。
+本次评测已单独归档至 `data/qwen4-integration/archive/20261221-gpqa64-official-00/`。归档包含 313 个文件，约 1.4 GB，覆盖完整逐题记录、思考正文、生成 token ID、服务与 worker 日志、动态库清单、官方资料、数据集、wheel 和私有算子二进制、评测代码。模型权重未复制，继续固定使用 `/data/models/Qwen4-35B-A3B`。
 
 - `ARCHIVE_README.md` 说明目录和复核方法
 - `SHA256SUMS` 已逐文件校验
