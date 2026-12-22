@@ -44,7 +44,7 @@
 
 ### 1.4 HC 随插件注册和部署
 
-三个 HyperConnection 算子由 `vllm-cl/csrc/qwen4_hc.cpp` 注册。该文件与其他 C++ 源码一起编译进现有的 `vllm_cl_C` 扩展。**部署时使用插件 wheel 和配套的完整 TYD 算子库。移除旧的独立绑定构建、挂载和环境变量，重启所有 worker。** 同一进程不能重复注册同名算子。
+三个 HyperConnection 算子由 `vllm-cl/csrc/qwen4_hc.cpp` 注册。该文件与其他 C++ 源码一起编译进现有的 `vllm_cl_C` 扩展。**部署时使用插件 wheel 和配套的完整 TYD 算子库。移除旧的旧的独立绑定构建、挂载和环境变量，重启所有 worker。** 同一进程不能重复注册同名算子。
 
 | 阶段 | 调用或产物 | 预期证据 |
 |---|---|---|
