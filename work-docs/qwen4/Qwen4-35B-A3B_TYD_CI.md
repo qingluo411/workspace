@@ -23,7 +23,7 @@
 |---|---|---|
 | `ChipLTech/pytorch` | `main` 的固定提交 | `08ae21d5abc2862e24a8881c47bdaf693b001634` |
 | `ChipLTech/vllm` | `main` 的固定提交 | `d9af2e9ffaf306ccaeaa501430009634eeb9ed96` |
-| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `069aebef6322a0cc5142ded9164fd18cbf756e31` |
+| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `4b9c98bd93b1b9cbfb15befbaeed63a5179b673c` |
 | `ChipLTech/DLC_Custom_Kernel` | `qingluo_feat_qwen4_261221` | `c0be3b439cab6bea5c91d605d03459825445411f` |
 
 `prepare.sh` 包含 SSH 克隆地址。首次不设置 `TORCH_REV`、`PLUGIN_REV` 和 `KERNEL_REV`。之后可由 CI 传入已审核的完整提交号，或将相应变量设为 `tip` 取该分支本次拉取的 HEAD。实际提交写入 `build/revisions`。一次只升级一个变量便于归因。引擎保持固定。未使用 TP8、EP、量化、V2 或 torch-cl 插件模式。
@@ -275,7 +275,7 @@ PY
 
 ### 5.1 迁移前团队主线四卡实测
 
-2026-12-21 使用插件 `ea8e0891ecf8`、算子仓库 `4d0b9f9e015a` 运行全部 9 档，共 864 条正式请求和 110,592 个输出 token。各格分别列出吞吐中位数（token/s）、首字 P95（ms）、TPOT P50（ms）。最后一列是同并发 mtp3 相对 fast 的变化。12 月 22 日将注册并入插件后未重跑九档，以下数据仅作迁移前参照。
+2026-12-21 使用插件 `4b9c98bd93b1`、算子仓库 `c0be3b439cab` 运行全部 9 档，共 864 条正式请求和 110,592 个输出 token。各格分别列出吞吐中位数（token/s）、首字 P95（ms）、TPOT P50（ms）。最后一列是同并发 mtp3 相对 fast 的变化。12 月 22 日将注册并入插件后未重跑九档，以下数据仅作迁移前参照。
 
 | 并发 | target | fast | mtp3 | 吞吐变化 / 首字变化 |
 |---:|---|---|---|---|
@@ -356,7 +356,7 @@ checkout() {
     printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)" >>build/revisions
 }
 checkout vllm main d9af2e9ffaf306ccaeaa501430009634eeb9ed96
-checkout vllm-cl "$BR" "${PLUGIN_REV:-069aebef6322a0cc5142ded9164fd18cbf756e31}"
+checkout vllm-cl "$BR" "${PLUGIN_REV:-4b9c98bd93b1b9cbfb15befbaeed63a5179b673c}"
 checkout DLC_Custom_Kernel "$BR" "${KERNEL_REV:-c0be3b439cab6bea5c91d605d03459825445411f}"
 unset PYTHONPATH LD_PRELOAD DLC_KERNEL_MAKE_FILTER DLC_KERNEL_FILTER
 export DLC_TPU_VERSION=2 MAX_JOBS=${MAX_JOBS:-8}
