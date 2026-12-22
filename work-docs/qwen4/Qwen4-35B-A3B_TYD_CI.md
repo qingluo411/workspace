@@ -32,7 +32,7 @@
 
 | `LANE` | 实际加载内容 | 用途 |
 |---|---|---|
-| `team` | 从团队源码全量构建，插件 wheel 已内置 HC 注册代码。优化档启用固定分界、混合提议和稀疏草稿压紧 | 四卡 CI 主路径。首次迁入先校验算子和库路径 |
+| `team` | 从团队源码全量构建，插件 wheel 已内置 HC 注册代码，部署时不再携带模型专用独立绑定。优化档启用固定分界、混合提议和稀疏草稿压紧 | 四卡 CI 主路径。首次迁入先校验算子和库路径 |
 | `system` | 镜像中的传统 DLC PyTorch 与配套系统库 | 仅用于普通图冒烟和 `perf --mode target` |
 | `ref` | 镜像中的历史 PyTorch。普通图使用历史系统库，优化档通过 `REF_NATIVE` 挂载已验收的完整库 `libcustom_dlc_perf_lib.so` | 仅用于旧设备库兼容性对照。插件沿用内置 HC 版本，缺少旧制品时省略 |
 
@@ -44,7 +44,7 @@
 
 ### 1.4 HC 随插件注册和部署
 
-三个 HyperConnection 算子由 `vllm-cl/csrc/qwen4_hc.cpp` 注册。该文件与其他 C++ 源码一起编译进现有的 `vllm_cl_C` 扩展。**部署时使用插件 wheel 和配套的完整 TYD 算子库。移除旧的旧的独立绑定构建、挂载和环境变量，重启所有 worker。** 同一进程不能重复注册同名算子。
+三个 HyperConnection 算子由 `vllm-cl/csrc/qwen4_hc.cpp` 注册。该文件与其他 C++ 源码一起编译进现有的 `vllm_cl_C` 扩展。**部署时使用插件 wheel 和配套的完整 TYD 算子库。移除旧独立绑定构建、挂载和环境变量，重启所有 worker。** 同一进程不能重复注册同名算子。
 
 | 阶段 | 调用或产物 | 预期证据 |
 |---|---|---|
@@ -118,7 +118,7 @@ bash prepare.sh 2>&1 | tee prepare.log
 cat build/revisions build/wheels.sha256
 ```
 
-`team` 的构建顺序为完整算子库 → 配套头文件与 PyTorch → 引擎和内置 HC 的插件 wheel。构建结束自动在新的 Python 进程运行 `verify_hc.py`。将 `build/hc-registration.json` 与构建记录共同归档。只想复查注册时，在 `q4-ci` 下运行下面的命令，无需占用设备。
+`team` 的构建顺序为完整算子库 → 配套头文件与 PyTorch → 含内置 HC 注册的引擎插件 wheel。构建结束自动在新的 Python 进程运行 `verify_hc.py`。将 `build/hc-registration.json` 与构建记录共同归档。只想复查注册时，在 `q4-ci` 下运行下面的命令，无需占用设备。
 
 ```bash
 (
@@ -356,7 +356,7 @@ checkout() {
     printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)" >>build/revisions
 }
 checkout vllm main d9af2e9ffaf306ccaeaa501430009634eeb9ed96
-checkout vllm-cl "$BR" "${PLUGIN_REV:-4b9c98bd93b1b9cbfb15befbaeed63a5179b673c}"
+checkout vllm-cl "$BR" "${PLUGIN_REV:-069aebef6322a0cc5142ded9164fd18cbf756e31}"
 checkout DLC_Custom_Kernel "$BR" "${KERNEL_REV:-c0be3b439cab6bea5c91d605d03459825445411f}"
 unset PYTHONPATH LD_PRELOAD DLC_KERNEL_MAKE_FILTER DLC_KERNEL_FILTER
 export DLC_TPU_VERSION=2 MAX_JOBS=${MAX_JOBS:-8}
