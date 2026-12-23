@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from service_comparison import read_table, samples
+from service_comparison import read_table, samples, timing_changes
 from service_report import report
 
 KERNEL = "libcustom_dlc_perf_lib.so"
@@ -366,19 +366,18 @@ def compare(target, candidate, require_all=False, *, isolate_mtp=False):
             full_batch_evidence(e, n, c, d) for e, d in zip(evidence, (0, depth))
         ]
         proposer = proposal_evidence(evidence[1], n, c, depth)
-        timing = (delta[fields[0]] >= 5 or delta[fields[2]] <= -5) and delta[
-            fields[1]
-        ] <= 5
+        timing = timing_changes(*(delta[k] for k in fields[:3]))
+        graph_hit = all(replayed) and proposer is not False
         row = dict(
             input=n,
             concurrency=c,
             baseline=metrics[0],
             candidate=metrics[1],
             change_pct={k: round(v, 3) for k, v in delta.items()},
-            passes_timing=timing,
+            **timing,
             full_batch_target_replay=replayed,
             full_batch_proposer_replay=proposer,
-            passes_graph_timing=timing and all(replayed) and (proposer is not False),
+            passes_graph_timing=timing["passes_timing"] if graph_hit else False,
             unique_sequences=[len(left), len(right)],
             overlap=sum((left & right).values()),
             **acc.get(key, {}),

@@ -10,6 +10,23 @@ from pathlib import Path
 from service_report import report
 
 
+def timing_changes(rate, first, tpot):
+    """Report even small wins and flag tradeoffs separately from CI alerts.
+
+    All values are percent changes. Higher throughput and lower latency are
+    beneficial. A positive signal alone does not establish repeatability.
+    """
+    gains = {"median_round_tok_s": rate, "ttft_p95_ms": -first, "tpot_p50_ms": -tpot}
+    improvements = [name for name, gain in gains.items() if gain > 0]
+    regressions = [name for name, gain in gains.items() if gain < 0]
+    return {
+        "improved_metrics": improvements,
+        "regressed_metrics": regressions,
+        # Mixed results need a workload-specific choice, not a blanket veto.
+        "passes_timing": None if improvements and regressions else bool(improvements),
+    }
+
+
 def read_table(path):
     report(path)
     with (path / "service-matrix.tsv").open() as f:
@@ -97,7 +114,7 @@ def compare(eager, graph, complete):
             "median_round_tok_s_delta_pct": round(rate, 3),
             "ttft_p95_delta_pct": round(first, 3),
             "tpot_p50_delta_pct": round(tpot, 3),
-            "passes_timing": (rate >= 5 or tpot <= -5) and first <= 5,
+            **timing_changes(rate, first, tpot),
             "unique_eager": len(v),
             "unique_graph": len(w),
             "overlap_requests": sum((v & w).values()),

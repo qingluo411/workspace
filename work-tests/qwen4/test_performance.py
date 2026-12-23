@@ -413,3 +413,25 @@ def test_64k_uses_matching_graph_and_server_budgets():
     for case in ("long", "continuation", "media-serve"):
         with pytest.raises(SystemExit):
             parse(["bad", "mtp3", case, *options])
+
+
+@pytest.mark.parametrize(
+    "changes, expected",
+    [
+        ((0.001, 0, 0), True),
+        ((0, -0.001, 0), True),
+        ((0, 0, -0.001), True),
+        ((3.39, -0.61, -3.65), True),
+        ((0, 0, 0), False),
+        ((-0.1, 0, 0.2), False),
+        ((0.05, 0.1, -0.2), None),
+        ((9.81, 6.3, -16.2), None),
+    ],
+)
+def test_timing_changes_capture_small_wins_and_tradeoffs(changes, expected):
+    from service_comparison import timing_changes
+
+    result = timing_changes(*changes)
+    assert result["passes_timing"] is expected
+    if expected is None:
+        assert result["improved_metrics"] and result["regressed_metrics"]

@@ -29,6 +29,7 @@ def install(runner, *, device=False):
     events = []
     seq = 0
     phase = []
+    target_shape = {}
     pending = []
     if device:
         import torch
@@ -60,6 +61,14 @@ def install(runner, *, device=False):
         @wraps(original)
         def timed(*args, **kwargs):
             tag = label or name
+            if tag == "target.prepare":
+                buf, _, rows, _ = args
+                target_shape.update(
+                    batch=buf.batch,
+                    width=buf.width,
+                    tokens=buf.n,
+                    starts=[int(r[3]) for r in rows],
+                )
             if tag == "draft.wait" and (
                 not phase or phase[-1] != "_copy_draft_token_ids_to_cpu"
             ):
@@ -144,6 +153,7 @@ def install(runner, *, device=False):
             initialized = True
         seq += 1
         events.clear()
+        target_shape.clear()
         start = perf_counter_ns()
         out = original_execute(self, scheduler_output, *args, **kw)
         events.append(("execute", start, perf_counter_ns()))
@@ -160,6 +170,7 @@ def install(runner, *, device=False):
         row = {
             "step": seq,
             "batch": n,
+            "target_shape": target_shape,
             "events": events,
             "counts": self.input_batch.num_accepted_tokens_cpu_tensor[:n].tolist()
             if getattr(self, "_qwen4_readback_reported", False)
