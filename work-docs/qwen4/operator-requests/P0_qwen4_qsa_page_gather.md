@@ -31,6 +31,8 @@ Python reference 仍保留安全物理页、valid mask 和无效 payload 清零�
 对应 `sparse.qsa_page_gather`，用于普通 QSA gather。`pages` 已经是单请求的物理页表，`selected` 是逻辑 token 位置，不再传入二维 `page_table` 或 per-request `seq_lens`。
 
 ```python
+import torch
+
 def qwen4_qsa_page_gather(
     kv_cache: torch.Tensor,       # [2, P, 1, block_size, D], BF16
     pages: torch.Tensor,           # [P], INT32, physical page IDs
@@ -48,6 +50,8 @@ def qwen4_qsa_page_gather(
 对应 `sparse.packed_gqa`，用于直接消费 `torch.dlc_sparse_attention_kv_cache` 的 512-wide packed KV。
 
 ```python
+import torch
+
 def qwen4_qsa_page_gather_packed(
     kv_cache: torch.Tensor,       # [2, P, 1, block_size, 256], BF16
     pages: torch.Tensor,           # [P], INT32
@@ -67,6 +71,8 @@ def qwen4_qsa_page_gather_packed(
 对应 `sparse_replay.replay_gqa`。该路径已经在 Python 侧把 page table 转为固定地址的物理 offsets，所以输入不是逻辑 page table。
 
 ```python
+import torch
+
 def qwen4_qsa_page_gather_replay(
     kv_cache: torch.Tensor,       # Qwen4 captured KV layout, BF16
     offsets: torch.Tensor,         # precomputed physical offsets, INT32
