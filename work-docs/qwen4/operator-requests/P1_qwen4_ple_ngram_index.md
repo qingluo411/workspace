@@ -1,0 +1,78 @@
+# [Operator Request] Qwen4 PLE N-gram index preparation
+
+## 需求类型
+
+新增融合算子。
+
+## 优先级
+
+P1。目标版本为 Qwen4 TYD PLE 优化里程碑，期望 2027-01-12 前提供可选接入版本。
+
+## 算子名称
+
+建议使用 `torch.ops._C_dlc.qwen4_ple_ngram_index`。
+
+## 背景与功能说明
+
+`vllm_cl/qwen4/ple.py` 的 `ngram_ids` 对已提交 token 做 EOS 处理、bigram/trigram hash、offset 拼接、modulo、owner rank 和 local row 准备。当前实现包含 `torch.where`、`torch.cat`、`torch.arange` 和多个 host/device 转换。PLE 只在少数层启用，但每次 decode 都会执行，短请求的固定开销较高。
+
+目标是把历史 token、EOS 边界、bigram/trigram hash、shard offset、owner rank、local row 和奇偶标志合并为一次 kernel。输出可以直接交给 P0 packed lookup。
+
+## 期望 API 与函数签名
+
+```python
+def qwen4_ple_ngram_index(
+    token_ids: torch.Tensor,       # [N], int64
+    multipliers: torch.Tensor,     # [K], int64
+    offsets: torch.Tensor,         # [K], int64
+    shard_sizes: torch.Tensor,     # [K], int32
+    eos_id: int,
+    rank: int,
+    owner: torch.Tensor,           # [N, K], int32 output
+    local_row: torch.Tensor,       # [N, K], int32 output
+    parity: torch.Tensor,          # [N, K], bool output
+) -> None:
+    ...
+```
+
+## 参数与返回值
+
+输入为 token history、hash multiplier、offset 和各 shard size。K 首版为 2 和 3。输出每个 n-gram 类型的 owner、local row 和 parity，函数不返回新 tensor。
+
+## 功能语义
+
+token history 在 EOS 处重置为 EOS。每个 n-gram 使用固定乘法器和 offset 计算全局 row，再按 shard size 计算 owner 和 local row。偶数/奇数 parity 来自全局 row `% 2`。溢出使用 INT64 定义的 wrap 或显式拒绝，必须在 ABI 中固定。
+
+## 支持范围与约束
+
+INT64 token 与 hash 中间值，INT32 输出。N=1–4096，K=2/3，TP4，EOS 可配置。支持 decode、prefill 尾部和 prefix resume。kernel 不修改 token history，不负责 table lookup。
+
+## 精度要求
+
+owner、local row、parity 与 Python `ngram_ids` reference 逐元素一致。EOS 前后边界、空 history、最大 token id 和 hash 溢出必须有固定结果。禁止出现负 local row 或越界 shard。
+
+## 测试范围
+
+- [x] bigram/trigram
+- [x] EOS 连续出现和 EOS 在首尾
+- [x] N=1/4/55/512/4096
+- [x] TP4 每个 rank
+- [x] prefix resume 和 MTP accepted prefix
+- [x] 长时间随机历史
+- [x] 性能回归
+
+## 验证环境与依赖版本
+
+TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd93b1b9cbfb15befbaeed63a5179b673c`。PyTorch `f84b648829e680928ca2b33a0ce3634030928b98`。DLC_Custom_Kernel `c0be3b439cab6bea5c91d605d03459825445411f`。
+
+## 验收标准
+
+- [ ] reference 逐元素通过
+- [ ] 结果可直接接 P0 packed lookup
+- [ ] prefix、MTP 和 EOS 边界通过
+- [ ] index preparation 时间降低 50% 或 PLE 总路径降低 8%
+- [ ] 提供不支持输入的回退
+
+## Reference、日志与附件
+
+Reference 为 `vllm_cl/qwen4/ple.py` 的 `ngram_ids`。请附随机 seed、token history、每种 K 的输出和 kernel profile。
