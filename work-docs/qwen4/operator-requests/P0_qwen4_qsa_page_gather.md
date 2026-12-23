@@ -142,7 +142,12 @@ def qwen4_qsa_page_gather_native(kv_cache, pages, selected, length):
     # kv_cache [2, P, 1, block_size, D], pages [P], selected [Q, S]
     if kv_cache.ndim != 5 or kv_cache.size(0) != 2 or kv_cache.size(2) != 1:
         raise ValueError("invalid Qwen4 KV cache layout")
-    if pages.ndim != 1 or selected.ndim != 2 or kv_cache.size(1) < 2:
+    if (
+        pages.ndim != 1
+        or selected.ndim != 2
+        or kv_cache.size(1) < 2
+        or kv_cache.size(-1) != 256
+    ):
         raise ValueError("invalid Qwen4 page gather inputs")
     block_size = kv_cache.size(3)
     capacity = pages.numel() * block_size
@@ -166,6 +171,8 @@ def qwen4_qsa_page_gather_native(kv_cache, pages, selected, length):
 
 def qwen4_qsa_page_gather_packed_native(kv_cache, pages, selected, length):
     # packed KV and attention indices for torch.dlc_sparse_attention_kv_cache
+    if kv_cache.ndim != 5 or kv_cache.size(0) != 2 or kv_cache.size(-1) != 256:
+        raise ValueError("invalid Qwen4 packed KV cache layout")
     block_size = kv_cache.size(3)
     count = (length + block_size - 1) // block_size
     if not 0 < count <= pages.numel() or selected.size(1) > 2051:
