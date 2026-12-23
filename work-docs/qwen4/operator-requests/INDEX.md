@@ -29,7 +29,7 @@ GLM metadata kernel 的核心做法是让设备一次读取 runner-owned 的 pos
 | P0-01 | MTP decode metadata refresh | P0 | 合并多次 metadata kernel 和小 tensor 拷贝，降低每步固定开销 |
 | P0-02 | KPool speculative commit | P0 | 减少拒绝回滚、尾页恢复和压缩池重算开销 |
 | P0-03 | GDN state metadata pack | P0 | 消除 state index、query bounds 和 sequence length 的分散整理 |
-| P0-04 | QSA page gather and invalid-lane mask | P0 | 合并页表检查、KV tile gather 和无效 lane 清零 |
+| P0-04 | QSA page gather and invalid-lane mask | P0 | 合并 page validity、物理 offset、KV tile gather，输出 main sparse attention invalid-index。materialized fallback 继续清零 invalid payload |
 | P0-05 | PLE packed table lookup | P0 | 合并 owner mask、奇偶行选择和 packed embedding |
 | P1-01 | PLE n-gram index preparation | P1 | 合并 INT64 hash、owner/local row 和 parity metadata |
 | P1-02 | QSA compressed-group append | P1 | 合并四 token 压缩、归一化、RoPE 和尾组处理 |
