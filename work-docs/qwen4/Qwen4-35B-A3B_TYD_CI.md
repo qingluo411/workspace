@@ -343,6 +343,9 @@ python compare.py results/lookup-ref results/lookup-on
 | `ep4` | 仅用于 `fast`，可叠加通用 `layout`、`sparse`。注意力仍 TP4，每卡 64 个专家，关闭固定 MoE，检查四个 worker 的专家范围 |
 | `target-argmax`、`draft-argmax`、`gdn-2d` | 分别试验目标或草稿的分片词表选取、普通解码 QKV 二维连续化。`draft-argmax` 需 MTP，`gdn-2d` 仅用于 fast |
 | `gdn-ba` | GDN 的 B/A 投影在满足连续、非复制和多行条件时一起转置。与 `gdn-2d` 独立 |
+| `sync-meta` | 同步 TP4 fast 或 MTP 短批，使用调度器修正后的 CPU 长度和展开后的页表。检查四个 worker 的 `Qwen4 sync metadata active` 与 `host slots True` |
+| `gdn-verify` | MTP 验证的小批量 QKV 布局和同组卷积页号复用。并发大于 1 时，检查四个 worker 的 `Qwen4 shared GDN convolution pages` |
+| `direct-proposal` | 同步非 padded 的 MTP 草稿压紧直写。须同时启用 `mtp`，检查四个 worker 的 `Qwen4 direct proposal metadata active` |
 
 ```bash
 python ci.py perf results/before --mode mtp2 --c 4
@@ -368,6 +371,20 @@ EP4 在四卡上已核对 40 层的映射、空专家与最终归约。选择并
 | EP4 fast | layout、sparse、ep4 | 64.679 | 888.122 | 55.372 |
 
 优化组合下 EP4 比 TP4 吞吐高 2.41%，低于切换门槛。24 个正式批次的输出集合均随并行方式变化，EP4 合成重复提示出现连续数字。两套独立基本检查均为三题全对、长提示通过，分别为 `0e7c1393` 的异步 TP4 MTP3 组合和 `3e91e027` 的同步 EP4 fast 组合。不得把这两组当成同一配置做全量正确率比较。默认仍为 TP4。
+
+### 5.6 同步 MTP2 第二批对照
+
+复现这一批时先设置 `export PLUGIN_REV=cd7e8d178ccfb24c66faf892d0593dc301fd98be`，按第 2 节在新目录构建。第 5.4 节表末三组是这一版新增的可选实验。保持同一构建、TP4 和 `reference`，依次执行以下命令。
+
+```bash
+python ci.py perf results/mtp2-reference --mode mtp2 --c 4 --framework layout --framework sparse --framework routing --framework mtp
+python ci.py perf results/mtp2-direct --mode mtp2 --c 4 --framework layout --framework sparse --framework routing --framework mtp --framework sync-meta --framework gdn-verify --framework direct-proposal
+python compare.py results/mtp2-reference results/mtp2-direct
+```
+
+上述命令用于同包开关对照。2026-12-23 的历史数据为跨提交对照，基线为 `0e7c13935cf8a5dd4a47e0e02d4af67bc6d1dcd8`，候选为 `cd7e8d17`。两版均在正式预热前额外执行过短批、稀疏边界和槽位复用探针。C4、128 输入和 128 输出、每档 96 条正式请求，吞吐中位数从 61.573 增至 63.659 token/s，TPOT P50 从 57.916 降至 55.801 ms，TTFT P95 从 953.869 降至 948.060 ms。接受数为 6,558/11,360 和 6,591/11,296。保持常规夜间配置。该结果未达到 5% 切换标准，不能替代常规告警基准。
+
+对照时保留每批输入次序和服务日志。重复合成提示可出现连续数字，历史两版都曾连续输出 108 个 ID 15。遇此情况应结合相同入批方式、不同提示及质量样本复核。出现连续异常感叹号、非有限值、设备断言或状态串扰，立即停止该档并排查。
 
 ## 6. 结果采集、告警与排障
 
@@ -723,6 +740,8 @@ FRAMEWORK = {
     "routing": ("SKIP_IDENTITY_MAP",), "ep4": ("EP4",),
     "target-argmax": ("TARGET_LOCAL_ARGMAX",), "draft-argmax": ("DRAFT_LOCAL_ARGMAX",),
     "gdn-2d": ("GDN_CONTIGUOUS",), "gdn-ba": ("GDN_PACK_BA",),
+    "sync-meta": ("SYNC_METADATA",), "gdn-verify": ("GDN_VERIFY_LAYOUT",),
+    "direct-proposal": ("DIRECT_PROPOSAL",),
 }
 
 def execute(a):
@@ -748,8 +767,9 @@ def execute(a):
         if a.framework:
             groups=set(a.framework)
             check(not a.fuse, "measure framework and required kernels separately")
-            check(meta["depth"] or not groups.intersection({"mtp", "draft-argmax"}), "MTP required")
+            check(meta["depth"] or not groups.intersection({"mtp", "draft-argmax", "gdn-verify", "direct-proposal"}), "MTP required")
             check(mode=="fast" or "gdn-2d" not in groups, "GDN 2D requires fast")
+            check("direct-proposal" not in groups or "mtp" in groups, "direct-proposal requires mtp")
             code="".join(f.read_text() for f in [*src.glob("*.py"),src.parent/"worker/dlc_model_runner.py"])
             for group in sorted(groups):
                 for name in FRAMEWORK[group]:
@@ -877,6 +897,12 @@ def execute(a):
             check_workers("Qwen4 PLE convolution weights prepacked")
         if a.single_readback or "mtp" in a.framework:
             check_workers("Qwen4 single readback active")
+        if "sync-meta" in a.framework:
+            check_workers("Qwen4 sync metadata active")
+        if "direct-proposal" in a.framework:
+            check_workers("Qwen4 direct proposal metadata active")
+        if "gdn-verify" in a.framework and a.c>1:
+            check_workers("Qwen4 shared GDN convolution pages")
         if a.fuse and a.trace_fusion:
             check_workers("[qwen4-fusion] "+a.fuse+": fused ")
     result.update(job=a.job,mode=mode,concurrency=a.c,lane=meta["lane"])
