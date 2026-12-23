@@ -10,7 +10,15 @@ P0。目标版本为 Qwen4 TYD TP4 QSA 稳定优化里程碑，期望 2027-01-05
 
 ## 算子名称
 
-建议使用 `torch.ops._C_dlc.qwen4_qsa_page_gather`。
+本需求对应三个独立的 DLC operator 注册名，分别覆盖 eager、packed 和 graph replay 路径。
+
+| 路径 | 注册名 | 主要输出 |
+|---|---|---|
+| eager page gather | `torch.ops._C_dlc.qwen4_qsa_page_gather` | K、V、valid mask |
+| packed 512-wide gather | `torch.ops._C_dlc.qwen4_qsa_page_gather_packed` | packed KV、attention indices、valid mask |
+| captured graph replay | `torch.ops._C_dlc.qwen4_qsa_page_gather_replay` | packed KV、attention indices |
+
+三个入口可以复用同一套底层实现，但 ABI、输入布局、输出布局和缓冲区生命周期分别定义。算子团队可以按同一 kernel family 实现，也可以先独立交付其中一个入口。
 
 ## 背景与功能说明
 
