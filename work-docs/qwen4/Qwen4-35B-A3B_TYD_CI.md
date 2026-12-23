@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B 在 TYD 四卡上的 CI 准确率与性能监控
 
-**交付给 CI 团队 · 2026-12-22 修订版 · 单实例 4 张 TYD · BF16 · V1 · TP4 / DP1 / PP1**
+**交付给 CI 团队 · 2026-12-23 修订版 · 单实例 4 张 TYD · BF16 · V1 · TP4 / DP1 / PP1**
 
 本文包含版本选择、数据校验、服务启动和回收、GPQA Diamond 评测、HTTP 性能测试、回归比较以及全部 CI 脚本。只需交付本 Markdown 文件。使用原始文件执行第 2 节的提取命令，无需个人工作区、旧评测结果、补丁或另一个测试仓库。运行还需要团队源码读取权限、匹配的 TYD 基础镜像、模型权重和 GPQA 数据，获取与校验方式见下文。
 
@@ -23,10 +23,10 @@
 |---|---|---|
 | `ChipLTech/pytorch` | `main` 的固定提交 | `08ae21d5abc2862e24a8881c47bdaf693b001634` |
 | `ChipLTech/vllm` | `main` 的固定提交 | `d9af2e9ffaf306ccaeaa501430009634eeb9ed96` |
-| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `4b9c98bd93b1b9cbfb15befbaeed63a5179b673c` |
+| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `069aebef6322a0cc5142ded9164fd18cbf756e31` |
 | `ChipLTech/DLC_Custom_Kernel` | `qingluo_feat_qwen4_261221` | `c0be3b439cab6bea5c91d605d03459825445411f` |
 
-`prepare.sh` 包含 SSH 克隆地址。首次不设置 `TORCH_REV`、`PLUGIN_REV` 和 `KERNEL_REV`。之后可由 CI 传入已审核的完整提交号，或将相应变量设为 `tip` 取该分支本次拉取的 HEAD。实际提交写入 `build/revisions`。一次只升级一个变量便于归因。引擎保持固定。未使用 TP8、EP、量化、V2 或 torch-cl 插件模式。
+`prepare.sh` 包含 SSH 克隆地址。首次不设置 `TORCH_REV`、`PLUGIN_REV` 和 `KERNEL_REV`。之后可由 CI 传入已审核的完整提交号，或将相应变量设为 `tip` 取该分支本次拉取的 HEAD。实际提交写入 `build/revisions`。一次只升级一个变量便于归因。引擎保持固定。默认矩阵使用 TP4、BF16、V1 和传统 DLC 模式。EP4 只在第 5.4 节单独启用。
 
 ### 1.2 三种运行环境
 
@@ -180,7 +180,7 @@ cltech_smi > results/devices-after.txt
 | 作业 | 预期 HC 执行 | 判定依据 |
 |---|---|---|
 | `smoke`、`perf --mode target` | 关闭 | 已注册，四个 worker 无 HC 调用记录 |
-| `perf --mode fast`、`perf --mode mtp3`、`gpqa-basic`、`gpqa` | 开启 | 四个 PID 均加载本次插件扩展且记录三项 HC 与固定分界入口 |
+| `perf --mode fast`、`perf --mode mtp1/mtp2/mtp3`、`gpqa-basic`、`gpqa` | 开启 | 四个 PID 均加载本次插件扩展且记录三项 HC 与固定分界入口 |
 
 这些日志证明对应实现已被调用，实际解码图是否重放需另查第 5 节的重放证据。2026-12-22 的普通图冒烟和 GPQA 基本检查均已按新规则验证。二进制交付方式变更后，性能基线应在新组合上复测并单独批准。
 
@@ -221,6 +221,15 @@ cat results/gpqa-basic/summary.json
 | 40 | 化学 | 215 | 435 | 正确 |
 | 157 | 生物 | 248 | 373 | 正确 |
 | 128 | 生物 | 2,827 | 32 | 通过长提示预填充检查，未计分 |
+
+#### 可选的异步与长文图验证
+
+使用团队插件 `0e7c13935cf8a5dd4a47e0e02d4af67bc6d1dcd8` 或含该改动的后续版本。`--async-input-readback` 及 `--sparse-buckets` 仅在 `team` 的 `gpqa-basic` 生效，常规监控保持关闭。异步模式可选的通用框架组仅限 `layout`、`sparse`、`routing`，同步 MTP 专用组不能用于此处。异步输入合并回读需要四个 worker 都打出命中记录。指定额外容量时仍保留最大的 65,536 桶。额外图会增加捕获耗时和常驻内存，实际选择以服务日志的 `Qwen4 sparse graph replay` 和 `bucket` 为准。2,827 输入只验证首个稀疏桶，不能证明其他桶的重放或长文吞吐。
+
+```bash
+python ci.py gpqa-basic results/async-graph --async-input-readback --sparse-buckets 4096,16384 --framework layout --framework sparse --framework routing --dry-run
+python ci.py gpqa-basic results/async-graph --async-input-readback --sparse-buckets 4096,16384 --framework layout --framework sparse --framework routing
+```
 
 ### 4.2 仅按需执行全量评测
 
@@ -296,6 +305,69 @@ MTP3 草稿接受率分别为 46.30%、46.11%、41.78%。单、双并发吞吐�
 | 4 | 49.626 / 1181.859 / 72.053 | 55.350 / 1121.164 / 64.616 | 50.478 / 1096.582 / 71.054 | −8.80% |
 
 MTP3 历史接受率依次为 46.30%、46.11%、42.01%。P25 仅供趋势参考，当前选型依据见第 5.1 节。
+
+### 5.3 可选的推测深度与候选算子对比
+
+夜间 9 档矩阵和第 1.1 节的首个基线保持不变。额外测 `--mode mtp1` 或 `--mode mtp2` 时，脚本按实际深度捕获 `B × (深度 + 1)` 行，检查目标图与提议图、四个 worker 的 HC 和固定 MoE、草稿计数及服务退出。新脚本与旧脚本的指纹不同，配对时用同一版脚本重跑两边。
+
+框架实验需用包含 `fusion_dispatch.py`、`readback.py` 和相应开关的插件重新构建。使用 `PLUGIN_REV=tip` 获取团队分支，并保存 `build/revisions` 中的实际版本，复测时固定同一提交。基础配置下 `QWEN4_FUSION_MODE=reference`，已验收 HC 等保持启用。`ci.py` 启动前会清理 shell 里的 `QWEN4_*`，请用下面的参数传入。每档实验新建目录。
+
+```bash
+# A 与 B 只改变卷积权重预整理。C 与 D 只改变同步贪心回读
+python ci.py perf results/fast-a --mode fast --c 4
+python ci.py perf results/fast-b --mode fast --c 4 --prepack-ple-conv
+python ci.py perf results/mtp2-c --mode mtp2 --c 4
+python ci.py perf results/mtp2-d --mode mtp2 --c 4 --single-readback
+python compare.py results/fast-a results/fast-b
+python compare.py results/mtp2-c results/mtp2-d
+# 下列命令仅在对应算子交付后使用。先诊断四个 worker 是否全部命中
+python ci.py perf results/lookup-check --mode fast --c 4 --fuse ple_packed_lookup --trace-fusion
+# 诊断通过后关闭 trace 做同版本独立计时
+python ci.py perf results/lookup-ref --mode fast --c 4
+python ci.py perf results/lookup-on --mode fast --c 4 --fuse ple_packed_lookup
+python compare.py results/lookup-ref results/lookup-on
+```
+
+`--fuse` 每次强制一项，候选值见本文 `ci.py` 参数列表。命中时缺少符号或 kernel 抛错会直接失败。诊断档还要求四个 PID 均打印对应的成功标记。固定 128 输入、128 输出无法触发长文稀疏注意力等入口，未命中的实验不作为算子验收或加速证据。更换配置需重启服务和重新捕图。查看 `manifest.json` 中的 `flags` 确认只有预期变量不同。单次回读仅用于同步非 padded、非 align 的贪心验证。GPQA 和普通夜间矩阵不自动开启这些实验。
+
+### 5.4 框架候选集中对照
+
+复现 2026-12-23 框架候选时，先在新的构建目录设置 `export PLUGIN_REV=3e91e0276752918b077a3dbd5e6dfa248345bc88`，按第 2 节构建团队包，再使用 `--framework`。首次接入的固定版本没有这些开关。默认夜间和 GPQA 参数不变。先以 `--dry-run` 查看 `flags`、`args` 和 `revisions`。同包基准关闭实验组，候选按负载组合启用。默认路径本身有更新时，还要以原插件的相同参数作父提交对照。
+
+| 可重复传入的组名 | 应用范围 |
+|---|---|
+| `layout` | PLE 和 GDN 卷积权重预整理、PLE 历史批量提交、稠密 QSA 仅投影索引 K、同一步复用 RoPE、图内整理延后提交的压缩键输入 |
+| `mtp` | 同步 MTP1–3，单次采样回读、接受数复用、同步借用采样结果、连续前缀切片、GDN 整表视图与草稿图直接传参 |
+| `sparse` | 增量压缩键、复用稀疏图计算出的键、按真实页表内容更新偏移。固定短负载只验证配置，需要长输入才能验证收益 |
+| `routing` | TP4 同编号专家跳过恒等映射，保持固定双核分界 |
+| `ep4` | 仅用于 `fast`，可叠加通用 `layout`、`sparse`。注意力仍 TP4，每卡 64 个专家，关闭固定 MoE，检查四个 worker 的专家范围 |
+| `target-argmax`、`draft-argmax`、`gdn-2d` | 分别试验目标或草稿的分片词表选取、普通解码 QKV 二维连续化。`draft-argmax` 需 MTP，`gdn-2d` 仅用于 fast |
+| `gdn-ba` | GDN 的 B/A 投影在满足连续、非复制和多行条件时一起转置。与 `gdn-2d` 独立 |
+
+```bash
+python ci.py perf results/before --mode mtp2 --c 4
+python ci.py perf results/after --mode mtp2 --c 4 --framework layout --framework mtp --framework routing
+python compare.py results/before results/after
+python ci.py perf results/tp4-combo --mode fast --c 4 --framework layout --framework sparse --framework routing
+python ci.py perf results/ep4-combo --mode fast --c 4 --framework layout --framework sparse --framework ep4
+# 可选的 EP4 真实题目检查。采用同步普通解码，独立留档，不并入异步 MTP3 基线
+python ci.py gpqa-basic results/ep4-basic --mode fast --framework layout --framework sparse --framework ep4
+```
+
+EP4 在四卡上已核对 40 层的映射、空专家与最终归约。选择并行策略时要在两组都开启相同的 `layout` 和 `sparse`，TP4 才可以加 `routing`。跨 EP4 与固定 TP4 的比较会触发 `compare.py` 的固定分界检查，应分别保留两侧 `summary.json` 和原始日志。切换回 TP4 时去掉 `--framework ep4` 并重启。框架组和新融合算子强制验证分开执行。运行配置写入清单，仅证明请求了相应路径，实际命中以日志或单独的 profiler 为准。
+
+### 5.5 四卡候选观测值
+
+2026-12-23 在插件 `3e91e027` 使用 `team`、合成 128 输入与 128 输出、C4、正式三轮各 32 请求。正式预热前额外做过边界请求，以下数据供有相同开关的实验定位使用。夜间九档仍使用各自批准的基线。
+
+| 模式 | `--framework` 组合 | 吞吐中位数 token/s | TTFT P95 毫秒 | TPOT P50 毫秒 |
+|---|---|---:|---:|---:|
+| TP4 fast | layout、sparse、routing | 63.159 | 931.207 | 56.552 |
+| TP4 mtp2 | layout、sparse、routing、mtp | 61.596 | 950.872 | 57.780 |
+| EP4 fast | ep4 | 59.001 | 922.966 | 61.076 |
+| EP4 fast | layout、sparse、ep4 | 64.679 | 888.122 | 55.372 |
+
+优化组合下 EP4 比 TP4 吞吐高 2.41%，低于切换门槛。24 个正式批次的输出集合均随并行方式变化，EP4 合成重复提示出现连续数字。两套独立基本检查均为三题全对、长提示通过，分别为 `0e7c1393` 的异步 TP4 MTP3 组合和 `3e91e027` 的同步 EP4 fast 组合。不得把这两组当成同一配置做全量正确率比较。默认仍为 TP4。
 
 ## 6. 结果采集、告警与排障
 
@@ -476,7 +548,7 @@ def make_job(job, mode, c, port, cards):
     model = json.loads((BUILD/"model.json").read_text())
     check(Path(model["path"]).is_dir(),"model mount")
     chat = job!="perf"
-    depth = 3 if mode=="mtp3" else 0
+    depth = int(mode[-1]) if mode.startswith("mtp") else 0
     context = 65536 if job in ("gpqa","gpqa-basic") else 4096
     opt = mode!="target"
     site = BUILD/"site"
@@ -489,7 +561,7 @@ def make_job(job, mode, c, port, cards):
     env = {k:v for k,v in os.environ.items() if not k.startswith(
            ("QWEN4_","VLLM_","DLC_","DLCCL_","PYTORCH_DLC_","Q_"))
            and k not in ("LD_PRELOAD","PYTHONPATH")}
-    flags = dict(DLC_VISIBLE_DEVICES=cards, DLC_TPU_VERSION="2", DLC_SYN_USE_SIM="0",
+    flags = dict(QWEN4_FUSION_MODE="reference", DLC_VISIBLE_DEVICES=cards, DLC_TPU_VERSION="2", DLC_SYN_USE_SIM="0",
         DLC_SKIP_VERSION_CHECK="0", DLCCL_ALGO="Ring", DLC_SYN_COPY_ASYNC="O3",
         DLC_SYN_GRAPH_CACHE="1", CUSTOM_KERNEL_PATH=str(kernel),
         VLLM_PLUGINS="dlc,dlc_patches", VLLM_DLC_MODE="legacy", VLLM_USE_V2_MODEL_RUNNER="0",
@@ -610,12 +682,20 @@ def stop(p):
     p.wait(timeout=20)
     raise RuntimeError("service session did not drain")
 
-def verify_activation(log, runtime, mode):
+def verify_activation(log, runtime, mode, ep4=False):
     expected = set(runtime["pids"])
     check(len(expected) == 4, "four distinct worker PIDs required")
-    enabled = mode in ("fast", "mtp3")
+    enabled = mode in ("fast", "mtp1", "mtp2", "mtp3")
     markers = {op: f"Qwen4 HC {op} active" for op in ("norm", "mix", "inject")}
-    markers["fixed_moe"] = "Qwen4 fixed MoE active"
+    if ep4:
+        markers["ep4"] = "Qwen4 EP4 local expert range"
+        check("Qwen4 fixed MoE active" not in log, "fixed TP4 MoE in EP4 mode")
+        mapped=re.findall(r"\bpid=(\d+)\)[^\n]*?Qwen4 EP4 local expert range (\d+) (\d+) layers (\d+)",log)
+        ranges={(int(pid),int(lo),int(hi),int(layers)) for pid,lo,hi,layers in mapped}
+        check(len(ranges)==4 and {r[0] for r in ranges}==expected and
+              {r[1:] for r in ranges}=={(i,i+64,40) for i in range(0,256,64)}, "EP4 expert placement")
+    else:
+        markers["fixed_moe"] = "Qwen4 fixed MoE active"
     evidence = {}
     for name, marker in markers.items():
         seen = {int(pid) for pid in re.findall(
@@ -634,6 +714,17 @@ def validate_graph(log,c,depth):
         check(re.search(fr"Qwen4 proposer replay \d+ {c} {depth} [1-9]\d*",log),
               "no full batch proposal replay")
 
+FRAMEWORK = {
+    "layout": ("PREPACK_PLE_CONV", "PREPACK_GDN_CONV", "BATCH_PLE_HISTORY",
+               "DENSE_INDEX_K", "SHARED_ROPE", "PACK_GRAPH_KEYS"),
+    "mtp": ("SINGLE_READBACK", "BORROW_SAMPLES", "REUSE_ACCEPTED", "COMPACT_MTP_INPUTS",
+            "GDN_TABLE_VIEW", "PROPOSAL_STAGING"),
+    "sparse": ("REUSE_SPARSE_KEYS", "INCREMENTAL_KEYS", "REUSE_PAGE_OFFSETS"),
+    "routing": ("SKIP_IDENTITY_MAP",), "ep4": ("EP4",),
+    "target-argmax": ("TARGET_LOCAL_ARGMAX",), "draft-argmax": ("DRAFT_LOCAL_ARGMAX",),
+    "gdn-2d": ("GDN_CONTIGUOUS",), "gdn-ba": ("GDN_PACK_BA",),
+}
+
 def execute(a):
     os.chdir(ROOT)
     os.umask(0o077)
@@ -641,9 +732,57 @@ def execute(a):
     cards=os.getenv("CARDS","0,1,2,3")
     check(re.fullmatch(r"\d+,\d+,\d+,\d+",cards) and len(set(map(int,cards.split(","))))==4,"four cards")
     mode=a.mode or ("mtp3" if a.job in ("gpqa","gpqa-basic") else "target")
-    check(a.job=="perf" or (a.c==1 and mode==("mtp3" if a.job in ("gpqa","gpqa-basic") else "target")), "invalid mode")
+    basic_fast=(a.job=="gpqa-basic" and mode=="fast" and a.c==1 and "ep4" in a.framework)
+    check(a.job=="perf" or basic_fast or (a.c==1 and mode==("mtp3" if a.job in ("gpqa","gpqa-basic") else "target")), "invalid mode")
     check(a.job!="perf" or a.mode, "specify --mode for perf")
     args,env,meta=make_job(a.job,mode,a.c,a.port,cards)
+    if a.framework or a.fuse or a.trace_fusion or a.single_readback or a.prepack_ple_conv:
+        basic_groups = (a.job=="gpqa-basic" and bool(a.framework)
+                        and (set(a.framework)<={"layout","sparse","routing"} or basic_fast)
+                        and not (a.fuse or a.trace_fusion or a.single_readback or a.prepack_ple_conv))
+        check(meta["lane"]=="team" and ((a.job=="perf" and mode!="target") or basic_groups),
+              "experiments require team perf or compatible team basic groups")
+        src=BUILD/"site/vllm_cl/qwen4"
+        check((src/"fusion_dispatch.py").is_file() and (src/"readback.py").is_file(), "build the Qwen4 dispatch plugin first")
+        flags=meta["flags"]
+        if a.framework:
+            groups=set(a.framework)
+            check(not a.fuse, "measure framework and required kernels separately")
+            check(meta["depth"] or not groups.intersection({"mtp", "draft-argmax"}), "MTP required")
+            check(mode=="fast" or "gdn-2d" not in groups, "GDN 2D requires fast")
+            code="".join(f.read_text() for f in [*src.glob("*.py"),src.parent/"worker/dlc_model_runner.py"])
+            for group in sorted(groups):
+                for name in FRAMEWORK[group]:
+                    check("QWEN4_"+name in code, "plugin lacks "+name)
+                    flags["QWEN4_"+name]="1"
+            if "ep4" in groups:
+                check(groups<={"ep4", "layout", "sparse"} and mode=="fast" and not a.prepack_ple_conv, "EP4 requires fast with optional layout or sparse")
+                flags["QWEN4_FIXED_MOE"]="0"
+                args.append("--enable-expert-parallel")
+        if a.single_readback:
+            check(meta["depth"]>0 and a.fuse!="mtp_readback", "single readback needs MTP and a separate comparison")
+            flags["QWEN4_SINGLE_READBACK"]="1"
+        if a.prepack_ple_conv:
+            check("QWEN4_PREPACK_PLE_CONV" in (src/"text.py").read_text(), "plugin lacks prepack support")
+            flags["QWEN4_PREPACK_PLE_CONV"]="1"
+        if a.trace_fusion:
+            flags["QWEN4_FUSION_TRACE"]="1"
+        if a.fuse:
+            flags["QWEN4_FUSION_MODE"]="auto"
+            flags["QWEN4_FUSE_"+a.fuse.upper()]="required"
+        env.update(flags)
+    if a.async_input_readback or a.sparse_buckets is not None:
+        check(a.job=="gpqa-basic" and mode=="mtp3" and meta["lane"]=="team", "async and graph experiments require team gpqa-basic mtp3")
+        src=BUILD/"site/vllm_cl/qwen4"
+        if a.async_input_readback:
+            check("QWEN4_ASYNC_INPUT_READBACK" in (src.parent/"worker/dlc_model_runner.py").read_text(), "plugin lacks async readback")
+            meta["flags"]["QWEN4_ASYNC_INPUT_READBACK"]="1"
+        if a.sparse_buckets is not None:
+            check("QWEN4_SPARSE_GRAPH_BUCKETS" in (src/"sparse_replay.py").read_text(), "plugin lacks sparse buckets")
+            values=a.sparse_buckets.split(",")
+            check(set(values)<={"4096","8192","16384","32768"} and len(values)==len(set(values)), "invalid extra sparse buckets")
+            meta["flags"]["QWEN4_SPARSE_GRAPH_BUCKETS"]=",".join(sorted(values,key=int))
+        env.update(meta["flags"])
     if a.serve_only:
         os.execve(args[0],args,env)
     if a.dry_run:
@@ -718,11 +857,28 @@ def execute(a):
     check(code in (0,-signal.SIGTERM) and (clean or drained) and not BAD.search(text),
           f"server error, inspect {log}")
     result["worker_grace_warning"] = not clean
-    result["hc"] = verify_activation(text, runtime, mode)
+    result["hc"] = verify_activation(text, runtime, mode, "ep4" in a.framework)
+    if a.async_input_readback:
+        seen=set(map(int,re.findall(r"\bpid=(\d+)\)[^\n]*?Qwen4 async input readback active",text)))
+        check(seen==set(runtime["pids"]), "async input readback missing on some workers")
+        result["async_input_workers"]=sorted(seen)
     with socket.socket() as probe:
         check(probe.connect_ex(("127.0.0.1",a.port)) != 0, "port still busy")
     if a.job=="perf":
         validate_graph(text,a.c,meta["depth"])
+    if a.job=="perf" or (a.job=="gpqa-basic" and a.framework):
+        expected=set(runtime["pids"])
+        def check_workers(marker):
+            seen=set(map(int,re.findall(r"\bpid=(\d+)\)[^\n]*?"+re.escape(marker),text)))
+            check(seen==expected, f"missing worker evidence for {marker}: {seen} vs {expected}")
+        if "layout" in a.framework:
+            check_workers("Qwen4 GDN convolution weights prepacked")
+        if a.prepack_ple_conv or "layout" in a.framework:
+            check_workers("Qwen4 PLE convolution weights prepacked")
+        if a.single_readback or "mtp" in a.framework:
+            check_workers("Qwen4 single readback active")
+        if a.fuse and a.trace_fusion:
+            check_workers("[qwen4-fusion] "+a.fuse+": fused ")
     result.update(job=a.job,mode=mode,concurrency=a.c,lane=meta["lane"])
     put(folder/"summary.json",result)
     print(json.dumps(result))
@@ -731,7 +887,16 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("job",choices=["smoke","gpqa","gpqa-basic","perf"])
     p.add_argument("output",type=Path)
-    p.add_argument("--mode",choices=["target","fast","mtp3"])
+    p.add_argument("--mode",choices=["target","fast","mtp1","mtp2","mtp3"])
+    p.add_argument("--framework", action="append", choices=sorted(FRAMEWORK), default=[])
+    p.add_argument("--async-input-readback",action="store_true")
+    p.add_argument("--sparse-buckets")
+    p.add_argument("--single-readback", action="store_true")
+    p.add_argument("--prepack-ple-conv", action="store_true")
+    p.add_argument("--trace-fusion", action="store_true")
+    p.add_argument("--fuse",choices=["ple_ngram_index","ple_packed_lookup","qsa_append_groups",
+        "qsa_page_gather","qsa_sparse_attention","kpool_speculative_commit","mtp_decode_metadata",
+        "gdn_state_metadata","gdn_conv_recurrent","mtp_readback","step_metadata_pack"])
     p.add_argument("--c",type=int,choices=[1,2,4],default=1)
     p.add_argument("--port",type=int,default=19175)
     run=p.add_mutually_exclusive_group()
