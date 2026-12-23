@@ -23,7 +23,7 @@
 |---|---|---|
 | `ChipLTech/pytorch` | `main` 的固定提交 | `08ae21d5abc2862e24a8881c47bdaf693b001634` |
 | `ChipLTech/vllm` | `main` 的固定提交 | `d9af2e9ffaf306ccaeaa501430009634eeb9ed96` |
-| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `069aebef6322a0cc5142ded9164fd18cbf756e31` |
+| `ChipLTech/vllm-cl` | `qingluo_feat_qwen4_261221` | `2ca49db8` |
 | `ChipLTech/DLC_Custom_Kernel` | `qingluo_feat_qwen4_261221` | `c0be3b439cab6bea5c91d605d03459825445411f` |
 
 `prepare.sh` 包含 SSH 克隆地址。首次不设置 `TORCH_REV`、`PLUGIN_REV` 和 `KERNEL_REV`。之后可由 CI 传入已审核的完整提交号，或将相应变量设为 `tip` 取该分支本次拉取的 HEAD。实际提交写入 `build/revisions`。一次只升级一个变量便于归因。引擎保持固定。默认矩阵使用 TP4、BF16、V1 和传统 DLC 模式。EP4 只在第 5.4 节单独启用。
@@ -310,6 +310,8 @@ MTP3 历史接受率依次为 46.30%、46.11%、42.01%。P25 仅供趋势参考�
 
 夜间 9 档矩阵和第 1.1 节的首个基线保持不变。额外测 `--mode mtp1` 或 `--mode mtp2` 时，脚本按实际深度捕获 `B × (深度 + 1)` 行，检查目标图与提议图、四个 worker 的 HC 和固定 MoE、草稿计数及服务退出。新脚本与旧脚本的指纹不同，配对时用同一版脚本重跑两边。
 
+当前框架优化基线为插件 `qingluo_feat_qwen4_261221@2ca49db8`。该提交包含第三批 reference 路径复用优化，包括稳定 block table staging、proposal upper-bound 私有缓冲、同步 metadata 提交缓存、SparseReplay compact staging、异步和 MTP host snapshot 复用、延迟 QSA key scratch、QSA packed key 分片写入及 greedy 临时量削减。动态 query offsets、upper bounds、返回的 draft token IDs 和跨请求 snapshot 仍保持独立刷新与所有权。
+
 框架实验需用包含 `fusion_dispatch.py`、`readback.py` 和相应开关的插件重新构建。使用 `PLUGIN_REV=tip` 获取团队分支，并保存 `build/revisions` 中的实际版本，复测时固定同一提交。基础配置下 `QWEN4_FUSION_MODE=reference`，已验收 HC 等保持启用。`ci.py` 启动前会清理 shell 里的 `QWEN4_*`，请用下面的参数传入。每档实验新建目录。
 
 ```bash
@@ -447,7 +449,7 @@ checkout() {
     printf '%s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)" >>build/revisions
 }
 checkout vllm main d9af2e9ffaf306ccaeaa501430009634eeb9ed96
-checkout vllm-cl "$BR" "${PLUGIN_REV:-069aebef6322a0cc5142ded9164fd18cbf756e31}"
+checkout vllm-cl "$BR" "${PLUGIN_REV:-2ca49db8}"
 checkout DLC_Custom_Kernel "$BR" "${KERNEL_REV:-c0be3b439cab6bea5c91d605d03459825445411f}"
 unset PYTHONPATH LD_PRELOAD DLC_KERNEL_MAKE_FILTER DLC_KERNEL_FILTER
 export DLC_TPU_VERSION=2 MAX_JOBS=${MAX_JOBS:-8}
