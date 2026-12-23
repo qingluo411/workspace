@@ -2,7 +2,7 @@
 
 更新时间 2026-12-23 UTC
 
-这些文件是提交到 `DLC_Custom_Kernel` 算子需求模板的完整 Issue 正文。每个文件都包含模板要求的字段，算子团队可以直接复制正文创建 Issue。当前只生成需求文档，没有调用 GitHub API，也没有创建远端 Issue。
+这些文件是提交到 `DLC_Custom_Kernel` 算子需求模板的完整 Issue 正文。每个文件都包含模板要求的字段，需求方已确认 11 项均已在 GitHub 创建，后续只跟踪原 Issue。框架接入与验证范围见[性能优化计划](../Qwen4-35B-A3B_TYD性能优化计划_2026-12-23.md)。
 每份 P0/P1/P2 Issue 正文还内嵌了一段 PyTorch native reference，作为逻辑语义和边界行为的唯一文字内参考。
 
 ## 目标和边界
