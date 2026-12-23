@@ -73,6 +73,29 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] graph/async 下无 race、覆盖或死锁
 - [ ] 提供 fallback 和异步使用说明
 
+## PyTorch native reference
+
+下面代码是一次性 readback 的 native reference。它把所有短向量按固定字段顺序写入同一个 pinned buffer，字段 offset 由调用方冻结。
+
+```python
+import torch
+
+def qwen4_mtp_readback_native(
+    sampled_ids, draft_ids, accepted_counts, committed_ids,
+    stop_flags, seq_lens, host_output,
+):
+    fields = (sampled_ids, draft_ids, accepted_counts, committed_ids, stop_flags, seq_lens)
+    offset = 0
+    for value in fields:
+        flat = value.reshape(-1).to(device="cpu", non_blocking=False)
+        end = offset + flat.numel()
+        host_output[offset:end].copy_(flat)
+        offset = end
+    return host_output[:offset]
+```
+
+生产实现可以把循环替换为一次异步 DMA，但字段顺序、元素数量和 event 完成前的 buffer 所有权必须保持一致。
+
 ## Reference、日志与附件
 
 Reference 为 Qwen4 MTP runner、`mtp.py` 和 `rollback.py` 中现有的 sampled/accepted/commit 处理。请附 stream/event 时间线、host copy 次数、字段 diff 和端到端吞吐。

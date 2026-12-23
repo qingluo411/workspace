@@ -96,6 +96,49 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 全接受 fast path 相比普通行减少可观测设备工作
 - [ ] Qwen4 算子不可用时自动回退
 
+## PyTorch native reference
+
+下面代码以纯 PyTorch 表达 KPool commit 的事务语义。`pool_reduce_native` 代表当前 Qwen4 KPool append 的数学 reference，实际项目中可替换为同一 reference 的具体 gate/APE 公式。重点是先恢复旧 tail，再只重算 accepted prefix，最后隔离 rejected suffix。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def pool_reduce_native(keys, gate_scores, ape):
+    # keys [R, D], gate_scores/ape [R] or broadcastable to [R]
+    logits = (gate_scores.float() + ape.float()).reshape(-1)
+    weights = F.softmax(logits, dim=0)
+    return (weights[:, None] * keys.float()).sum(0).to(keys.dtype)
+
+def qwen4_kpool_commit_native(
+    keys, gate_scores, ape, accepted_counts,
+    old_tail, tail_cache, pool_cache, tail_slots, pool_slots,
+):
+    # Every row owns one request. Cache tensors are cloned here only to make
+    # the reference side effect explicit and easy to compare with the kernel.
+    new_tail = tail_cache.clone()
+    new_pool = pool_cache.clone()
+    batch, width = accepted_counts.numel(), keys.shape[1]
+    for b in range(batch):
+        keep = int(accepted_counts[b].item())
+        keep = max(0, min(keep, width))
+        if keep == width:
+            continue
+        # Restore the complete old tail before any overlapping write.
+        new_tail[tail_slots[b]] = old_tail[b]
+        # Recompute only the visible accepted prefix. Rejected rows stay hidden.
+        for row in range(keep):
+            slot = int(pool_slots[b, row].item())
+            if slot >= 0:
+                new_pool[slot] = pool_reduce_native(
+                    keys[b, row], gate_scores[b, row], ape[b, row]
+                )
+        rejected = pool_slots[b, keep:]
+        valid = rejected >= 0
+        new_pool[rejected[valid]] = 0
+    return new_tail, new_pool
+```
+
 ## Reference、日志与附件
 
 现有 Qwen4 reference 为 `vllm_cl/qwen4/rollback.py`、QSA group state 和 MTP transaction 代码。GLM reference 为 DLC_Custom_Kernel `ad227703f927950bf6aacce99d05bc027831614d` 中的 `dlc_kernels/pooling/kpool_commit.c`，以及 vllm-cl `af4232ca0a72d21f53bf89a0ddf6335b9afac0cf` 的 `kpool_speculative.py`。请附 overlap case、page table、accepted counts、kernel trace 和端到端前后对照。

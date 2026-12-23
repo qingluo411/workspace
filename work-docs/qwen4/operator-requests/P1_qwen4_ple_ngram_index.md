@@ -73,6 +73,30 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] index preparation 时间降低 50% 或 PLE 总路径降低 8%
 - [ ] 提供不支持输入的回退
 
+## PyTorch native reference
+
+下面代码直接对应 Qwen4 当前 `ngram_ids` 的 PyTorch 逻辑，保留 INT64 hash、EOS history、offset 和 modulo 语义。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def qwen4_ple_ngram_index_native(tokens, multipliers, offsets, sizes, eos=248044):
+    if tokens.dtype != torch.int64 or tokens.ndim != 1:
+        raise ValueError("tokens must be a 1D INT64 tensor")
+    padded = F.pad(tokens, (2, 0), value=eos)
+    previous = padded[1:-1]
+    older = torch.where(previous == eos, eos, padded[:-2])
+    bigram = tokens * multipliers[0] ^ (previous * multipliers[1])
+    trigram = bigram ^ (older * multipliers[2])
+    values = (bigram, trigram)
+    return torch.cat(
+        [x[:, None] % size + offset
+         for x, size, offset in zip(values, sizes.chunk(2), offsets.chunk(2))],
+        dim=-1,
+    )
+```
+
 ## Reference、日志与附件
 
 Reference 为 `vllm_cl/qwen4/ple.py` 的 `ngram_ids`。请附随机 seed、token history、每种 K 的输出和 kernel profile。

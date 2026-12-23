@@ -105,6 +105,40 @@ Golden 是 Python reference 和固定随机 metadata。索引、有效 mask、�
 - [ ] 不可用时 Qwen4 自动回退到现有实现
 - [ ] kernel、绑定、文档和最小复现已提交
 
+## PyTorch native reference
+
+下面代码是独立的 PyTorch eager 参考。它采用逻辑页表 `[B, P]` 和位置 `[B, W]`，用于冻结索引语义。设备 kernel 必须与这段代码的有效 lane、负页和长度规则一致。
+
+```python
+import torch
+
+def qwen4_mtp_decode_metadata_native(
+    positions, seq_lens, slot_mapping, state_tables,
+    pool_source, tail_source, accepted_counts,
+    block_size, pool_factor, width,
+):
+    bsz = seq_lens.numel()
+    pos = positions.reshape(bsz, width).to(torch.int64)
+    live = slot_mapping.reshape(bsz, width).to(torch.int64)
+    valid = (pos >= 0) & (live >= 0)
+
+    state_outputs = []
+    page = torch.div(pos.clamp_min(0), block_size, rounding_mode="floor")
+    for table in state_tables:
+        safe = page.clamp_max(table.size(1) - 1)
+        out = table[:bsz].gather(1, safe)
+        state_outputs.append(torch.where(valid, out, -1).to(torch.int32))
+
+    normalized_pool = pool_source[:bsz].to(torch.int64)
+    normalized_pool = torch.where(
+        normalized_pool >= 0, normalized_pool // pool_factor, -1
+    ).to(torch.int32)
+    qsa_slots = torch.where(valid, live, -1).to(torch.int32)
+    tail_slots = torch.where(valid, live, -1).to(torch.int32)
+    draft_lengths = (seq_lens + accepted_counts).to(torch.int32)
+    return state_outputs, normalized_pool, qsa_slots, tail_slots, draft_lengths
+```
+
 ## Reference、日志与附件
 
 Reference 为 Qwen4 `vllm_cl/qwen4/metadata.py`、`sparse_replay.py` 和 MTP runner 的现有 metadata 逻辑。GLM 参考提交 `ad227703f927950bf6aacce99d05bc027831614d`、`36d83272becc53d323810682a223da02c05c8938` 和 vllm-cl `af4232ca0a72d21f53bf89a0ddf6335b9afac0cf`。算子团队需附 kernel ABI、设备 profile、失败 case 和每种 B/W 的时间表。

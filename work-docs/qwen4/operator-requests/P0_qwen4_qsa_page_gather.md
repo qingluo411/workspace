@@ -83,6 +83,36 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 输出可直接接入现有 sparse attention kernel
 - [ ] 不支持场景有明确回退
 
+## PyTorch native reference
+
+下面代码假定物理 KV cache 为 `[2, physical_pages, block_size, head_dim]`，其中第 0 维分别是 K 和 V。它明确实现 page validity、物理页映射、尾页有效性和无效 lane 清零。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def qwen4_qsa_page_gather_native(
+    kv_cache, page_table, selected_pages, seq_lens, block_size,
+):
+    batch, rows = selected_pages.shape
+    head_dim = kv_cache.size(-1)
+    token = selected_pages.to(torch.int64)
+    valid = (token >= 0) & (token < seq_lens[:, None])
+    logical_page = token.clamp_min(0) // block_size
+    in_page = token.clamp_min(0) % block_size
+    valid = valid & (logical_page < page_table.size(1))
+    safe_page = logical_page.clamp_max(page_table.size(1) - 1)
+    physical = page_table.gather(1, safe_page)
+    valid = valid & (physical > 0) & (physical < kv_cache.size(1))
+    safe_physical = torch.where(valid, physical, torch.zeros_like(physical))
+    safe_page = safe_physical.reshape(-1)
+    safe_in_page = in_page.reshape(-1)
+    gathered_k = kv_cache[0, safe_page, safe_in_page].reshape(batch, rows, head_dim)
+    gathered_v = kv_cache[1, safe_page, safe_in_page].reshape(batch, rows, head_dim)
+    mask = valid[..., None]
+    return gathered_k.masked_fill(~mask, 0), gathered_v.masked_fill(~mask, 0), valid
+```
+
 ## Reference、日志与附件
 
 Reference 为 `vllm_cl/qwen4/sparse.py` 的 `paged_gqa`、`packed_gqa`，以及 `sparse_replay.py` 的 `replay_gqa`。QSA 入口为 `qwen4/qsa.py`。请附 4/55/56/512 行 trace、page table、valid mask、设备错误日志和前后 kernel 时间。

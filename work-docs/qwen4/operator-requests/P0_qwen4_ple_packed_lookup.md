@@ -79,6 +79,25 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 查表路径 kernel 时间降低 40% 或 PLE step 时间降低 10%
 - [ ] 提供 fallback、单测和 profile
 
+## PyTorch native reference
+
+下面代码等价于当前 `PairedTable.local_rows` 的 native reference，包含 owner mask、packed pair lookup、奇偶行选择和非 owner 清零。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def qwen4_ple_packed_lookup_native(ids, rank, shard_start, shard_rows, packed_table):
+    local = ids.to(torch.int64) - int(shard_start)
+    owned = (local >= 0) & (local < int(shard_rows))
+    safe = torch.where(owned, local, torch.zeros_like(local))
+    pair = F.embedding((safe // 2).reshape(-1).to(torch.int64), packed_table)
+    first, second = pair.chunk(2, dim=-1)
+    odd = (safe.reshape(-1, 1) % 2).bool()
+    out = torch.where(odd, second, first)
+    return out * owned.reshape(-1, 1).to(out.dtype)
+```
+
 ## Reference、日志与附件
 
 Reference 为 `vllm_cl/qwen4/ple.py` 中 `PairedTable.forward`。请附每个 rank 的 owner mask、id、输出差异、kernel 时间以及 all-reduce 前后的端到端对照。

@@ -74,6 +74,40 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 图重放 1,000 step 无地址变化
 - [ ] 提供 fallback 和 profile
 
+## PyTorch native reference
+
+下面代码对应 Qwen4 当前 `append_groups` 和 `rotate` 的 native reference，显式保留未满四行的 pending tail。
+
+```python
+import torch
+
+def qwen4_rotate_native(x, cos_sin):
+    cos, sin = cos_sin.reshape(len(x), 1, 64).chunk(2, dim=-1)
+    a, b = x[..., :64].chunk(2, dim=-1)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin, x[..., 64:]), dim=-1)
+
+def qwen4_qsa_append_groups_native(raw, cos_sin, state, rms_norm):
+    if raw.numel() == 0:
+        return state.get("keys")
+    if state.get("raw") is not None:
+        raw = torch.cat((state["raw"], raw))
+        cos_sin = torch.cat((state["cs"], cos_sin))
+    complete = (raw.size(0) // 4) * 4
+    if complete:
+        pooled = raw[:complete].float().reshape(-1, 4, 128).mean(1).to(raw.dtype)
+        groups = qwen4_rotate_native(
+            rms_norm(pooled).unsqueeze(1), cos_sin[:complete:4]
+        ).squeeze(1)
+        state["keys"] = groups if state.get("keys") is None else torch.cat((state["keys"], groups))
+    if complete < raw.size(0):
+        state["raw"] = raw[complete:].clone()
+        state["cs"] = cos_sin[complete:].clone()
+    else:
+        state.pop("raw", None)
+        state.pop("cs", None)
+    return state.get("keys")
+```
+
 ## Reference、日志与附件
 
 Reference 为 `vllm_cl/qwen4/sparse.py` 的 `append_groups`、`rotate` 和 `qsa.py` 的 group state。请附完整/尾组输出、回滚前后 state 和 kernel trace。

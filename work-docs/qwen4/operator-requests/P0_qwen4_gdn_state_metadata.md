@@ -86,6 +86,31 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 不支持 shape 时明确报错并回退
 - [ ] 提供 kernel 单测、绑定和 profile
 
+## PyTorch native reference
+
+下面代码直接用 PyTorch 构造 GDN 的 state indices、query bounds、token indices 和有效长度。它是 P0 metadata kernel 的逻辑 reference，state page 为负时对应 lane 必须保持无效。
+
+```python
+import torch
+
+def qwen4_gdn_state_metadata_native(
+    positions, seq_lens, accepted_counts, state_page_source,
+    active_mask, width,
+):
+    batch = seq_lens.numel()
+    pos = positions.reshape(batch, width).to(torch.int32)
+    accepted = accepted_counts.to(torch.int32).clamp_min(0).clamp_max(width)
+    lengths = torch.where(active_mask, accepted, torch.zeros_like(accepted))
+    valid = torch.arange(width, device=pos.device)[None, :] < lengths[:, None]
+    state = state_page_source[:, None, :].expand(batch, width, -1).clone()
+    state = torch.where(valid[..., None], state, -1)
+    token_indices = torch.where(valid, pos, -1).reshape(-1)
+    query_start_loc = torch.cat(
+        [torch.zeros(1, dtype=torch.int32, device=pos.device), lengths.cumsum(0)]
+    )
+    return state.to(torch.int32), query_start_loc, token_indices, lengths
+```
+
 ## Reference、日志与附件
 
 Reference 为 `vllm_cl/qwen4/metadata.py`、`text.py` 和 `rollback.py` 中的 state index 与 query bounds 构造。GLM 参考为 vllm-cl `af4232ca0a72d21f53bf89a0ddf6335b9afac0cf` 的 `gdn_spec_metadata.py` 与 `fused_decode_metadata.py`。请附每个 group 的页表、输出 hash、首个错误位置和设备 trace。

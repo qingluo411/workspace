@@ -74,6 +74,39 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] graph replay 和 fallback 可用
 - [ ] 任何融合方案都不改变 rejected suffix 和 prefix 语义
 
+## PyTorch native reference
+
+下面代码把 Qwen4 的 KPool 选组、页表 gather、masked softmax 和 weighted V 写成纯 PyTorch reference。它用于判断分段实现和候选端到端融合的逻辑等价性。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def qwen4_kpool_sparse_attention_native(
+    indexer_query, indexer_keys, kv_cache, page_table, seq_lens, topk=512,
+):
+    # indexer_query [B, Q, D], indexer_keys [B, G, D]
+    scores = torch.matmul(indexer_query.float(), indexer_keys.float().transpose(-1, -2))
+    scores = scores.relu().sum(dim=-2)
+    group_ids = scores.argsort(dim=-1, descending=True, stable=True)[..., :topk]
+    token_ids = group_ids[..., None] * 4 + torch.arange(4, device=scores.device)
+    token_ids = token_ids.reshape(token_ids.size(0), -1)
+    token_valid = (token_ids >= 0) & (token_ids < seq_lens[:, None])
+    logical_page = token_ids.clamp_min(0) // page_table.size(-1)
+    in_page = token_ids.clamp_min(0) % page_table.size(-1)
+    physical = page_table.gather(1, logical_page.clamp_max(page_table.size(1) - 1))
+    token_valid &= (physical > 0) & (physical < kv_cache.size(1))
+    safe = torch.where(token_valid, physical, torch.zeros_like(physical))
+    k = kv_cache[0, safe, in_page]
+    v = kv_cache[1, safe, in_page]
+    k = k.masked_fill(~token_valid[..., None], 0)
+    v = v.masked_fill(~token_valid[..., None], 0)
+    logits = torch.matmul(indexer_query.float(), k.transpose(-1, -2)) / 16.0
+    logits = logits.masked_fill(~token_valid[:, None, :], -1.0e30)
+    probs = logits.softmax(-1) * token_valid[:, None, :]
+    return torch.matmul(probs.to(v.dtype), v), group_ids
+```
+
 ## Reference、日志与附件
 
 Reference 为 `qwen4/sparse.py` 的 `select`、`paged_gqa`、`packed_gqa`，以及 `sparse_replay.py` 的 `replay_gqa`。GLM 参考为 DLC_Custom_Kernel 的 KPool top-k 优化提交和 vllm-cl `af4232ca0a72d21f53bf89a0ddf6335b9afac0cf`。请附分阶段 trace、HBM/VMEM 使用、top-k 差集和端到端前后对照。

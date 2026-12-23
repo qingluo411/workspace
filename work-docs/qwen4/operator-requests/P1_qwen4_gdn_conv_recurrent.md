@@ -79,6 +79,44 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 失败时自动走分段 fallback
 - [ ] 提供 ABI、测试、profile 和接入示例
 
+## PyTorch native reference
+
+下面代码把 packed decode 的 GDN 递推核心写成 PyTorch native reference。它使用 FP32 中间值、显式 state gather/writeback，并保留 Q/K head 扩展和 gated delta update 的顺序。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def qwen4_gdn_conv_recurrent_native(
+    mixed_qkv, a, b, A_log, dt_bias, scale, state, state_indices,
+):
+    batch, qkv_dim = mixed_qkv.shape
+    hv, value_dim, key_dim = state.shape[-3:]
+    qk_dim = qkv_dim - hv * value_dim
+    heads = (qk_dim // 2) // key_dim
+    hk = heads * key_dim
+    h = state[state_indices.to(torch.long)].float()
+    x = mixed_qkv.float()
+    q = x[:, :hk].reshape(batch, heads, key_dim)
+    k = x[:, hk:2 * hk].reshape(batch, heads, key_dim)
+    v = x[:, 2 * hk:].reshape(batch, hv, value_dim)
+    q = F.normalize(q, dim=-1, eps=1e-6) * scale
+    k = F.normalize(k, dim=-1, eps=1e-6)
+    expand = hv // heads
+    q = q[:, :, None, :].expand(batch, heads, expand, key_dim).reshape(batch, hv, key_dim)
+    k = k[:, :, None, :].expand(batch, heads, expand, key_dim).reshape(batch, hv, key_dim)
+    gate = torch.exp(-torch.exp(A_log.float())[None, :] * F.softplus(a.float() + dt_bias.float()[None, :]))
+    beta = torch.sigmoid(b.float())
+    h = h * gate[..., None, None]
+    hk = torch.matmul(h, k[..., None]).squeeze(-1)
+    delta = (v - hk) * beta[..., None]
+    h = h + delta[..., None] * k[..., None, :]
+    out = torch.matmul(h, q[..., None]).squeeze(-1)
+    state = state.clone()
+    state[state_indices.to(torch.long)] = h.to(state.dtype)
+    return out.to(mixed_qkv.dtype), state
+```
+
 ## Reference、日志与附件
 
 Reference 为 Qwen4 `text.py` 的 `gdn_single_rows`、vLLM fused recurrent op 和 `metadata.py`。请附 prefill/decode/MTP 三类 trace、state page diff、首个分歧 token 和 kernel 时间。

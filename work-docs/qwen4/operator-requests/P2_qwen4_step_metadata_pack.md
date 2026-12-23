@@ -74,6 +74,33 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] graph、MTP 和 fallback 通过
 - [ ] 提供字段布局文档和 profile
 
+## PyTorch native reference
+
+下面代码把 decode step 的离散 metadata pack 成固定布局的 INT32 buffer。它用于冻结字段 offset 和无效 lane 的清零语义。
+
+```python
+import torch
+
+def qwen4_step_metadata_pack_native(
+    query_start_loc, seq_lens, slot_mapping, state_indices,
+    accepted_counts, graph_offsets, packed,
+):
+    values = (
+        query_start_loc, seq_lens, slot_mapping,
+        state_indices, accepted_counts, graph_offsets,
+    )
+    offset = 0
+    packed.zero_()
+    for value in values:
+        flat = value.to(dtype=torch.int32).reshape(-1)
+        end = offset + flat.numel()
+        if end > packed.numel():
+            raise ValueError("packed metadata buffer is too small")
+        packed[offset:end].copy_(flat)
+        offset = end
+    return packed[:offset]
+```
+
 ## Reference、日志与附件
 
 Reference 为 Qwen4 `metadata.py`、`sparse_replay.py`、`mtp.py` 和 runner 中的 metadata 生成逻辑。GLM 参考为 vllm-cl `8a668453` 的 uniform decode metadata 变更，以及 `af4232ca0a72d21f53bf89a0ddf6335b9afac0cf` 的 fused metadata 接入。请附 packed 字段表、offset、host launch 统计和 kernel trace。
