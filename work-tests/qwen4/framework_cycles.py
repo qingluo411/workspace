@@ -16,6 +16,7 @@ def groups(name):
     for needle, group in (
         ("fused_moe", "MoE"),
         ("gated_delta", "GDN recurrent"),
+        ("gating_delta_rule", "GDN recurrent"),
         ("causal_conv", "conv1d"),
         ("qwen4_hc_", "HC"),
         ("matmul", "matmul"),
