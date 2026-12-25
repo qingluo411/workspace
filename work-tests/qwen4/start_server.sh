@@ -33,7 +33,7 @@ exec "$ws/.venv/bin/vllm" serve /data/models/Qwen4-35B-A3B \
   --tensor-parallel-size 4 \
   --dtype bfloat16 \
   --max-model-len 4096 \
-  --max-num-batched-tokens 512 \
+  --max-num-batched-tokens 4096 \
   --max-num-seqs 4 \
   --block-size 256 \
   --mamba-ssm-cache-dtype bfloat16 \
