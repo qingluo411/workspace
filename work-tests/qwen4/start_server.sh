@@ -41,6 +41,7 @@ exec "$ws/.venv/bin/vllm" serve /data/models/Qwen4-35B-A3B \
   --mamba-ssm-cache-dtype bfloat16 \
   --mamba-cache-mode align \
   --enable-prefix-caching \
+  --enable-prompt-tokens-details \
   --gpu-memory-utilization 0.9 \
   --trust-remote-code \
   --chat-template-content-format string \
@@ -48,4 +49,5 @@ exec "$ws/.venv/bin/vllm" serve /data/models/Qwen4-35B-A3B \
   --async-scheduling \
   --enable-expert-parallel \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3,"disable_padded_drafter_batch":false}' \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,12,16],"custom_ops":["none"]}'
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,12,16],"custom_ops":["none"]}' \
+  "$@"

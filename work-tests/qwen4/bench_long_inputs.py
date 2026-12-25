@@ -19,10 +19,11 @@ def metrics(url):
         "spec_decode_num_accepted_tokens",
         "spec_decode_num_draft_tokens",
         "prefix_cache_hits",
+        "prefix_cache_queries",
         "generation_tokens",
     ):
         match = re.search(
-            r"^vllm:" + metric + r"_total\{[^}]*\} ([0-9.]+)",
+            r"^vllm:" + metric + r"_total\{[^}]*\} ([0-9.eE+-]+)",
             response.text,
             re.MULTILINE,
         )
