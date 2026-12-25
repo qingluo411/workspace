@@ -8,6 +8,8 @@ export CUSTOM_KERNEL_PATH=/usr/local/chipltech/synapse/lib
 export LD_LIBRARY_PATH="$runtime/torch/lib:$CUSTOM_KERNEL_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export DLC_VISIBLE_DEVICES=0,1,2,3 DLC_SYN_USE_SIM=0 DLC_TPU_VERSION=2 DLC_SKIP_VERSION_CHECK=0
 export DLC_SYN_GRAPH_CACHE=1
+# Limit CPU thread contention across the four TP workers.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export VLLM_PLUGINS=dlc,dlc_patches
 
 # Exercise the actual scatter ABI in the simulator before opening any TYD card.
