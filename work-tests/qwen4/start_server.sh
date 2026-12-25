@@ -34,7 +34,7 @@ exec "$ws/.venv/bin/vllm" serve /data/models/Qwen4-35B-A3B \
   --port 19926 \
   --tensor-parallel-size 4 \
   --dtype bfloat16 \
-  --max-model-len 4096 \
+  --max-model-len 67584 \
   --max-num-batched-tokens 4096 \
   --max-num-seqs 4 \
   --block-size 256 \
