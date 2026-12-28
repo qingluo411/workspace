@@ -1,7 +1,7 @@
 # Hy4-flash-Mix 在 Chipltech TYD（8×DLC）上的部署与测试指南
 
 > **适用对象**：需要将 `Hy4-flash-Mix` 模型部署到 8×TYD 加速器并提供生产级 OpenAI 兼容服务（支持文本、多模态图片/视频、Prefix Cache、DFly-5 投机解码及概率采样）的研发与测试同事。  
-> **版本日期**：2026-12-28（P0 + P1 + P2 全量优化已合入版）
+> **版本日期**：2026-12-28（P0 + P1 + P2 全量优化已合入，已 rebase 同步上游 `main` 并适配 `torch-cl` `f9a6e4dad8`）
 
 ---
 
@@ -23,7 +23,7 @@
 | 加速卡 | 8× Chipltech TYD（`/dev/cltech0..7`，64 GiB HBM/卡，`DLC_TPU_VERSION=2`） |
 | 驱动 / 运行时 | `Driver Version_v26.4.11`（Api 26）、`libsynapse_core.so`、`libdlccl.so` |
 | 开发镜像 | `fast-cr.infraai.top/chipltech/qingluo-tyd-dev:v1` |
-| Python / PyTorch | Python 3.10（`/root/workspace/.venv/bin/python`）、PyTorch 2.5.0（`torch-cl` `17c895e853`，**无需修改 `pytorch` 仓**） |
+| Python / PyTorch | Python 3.10（`/root/workspace/.venv/bin/python`）、PyTorch 2.5.0（`torch-cl` **`origin/main` `>= f9a6e4dad8`**；Hy4 本身无需单独分支，但需跟随上游 `main` 以匹配 `#2346`/`#2403` ABI） |
 | 并行策略 | `TP=8 + EP=8`（`--tensor-parallel-size 8 --enable-expert-parallel`） |
 
 ### 1.3 必须使用的代码仓库与分支（共 3 个）
@@ -32,11 +32,12 @@
 
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
-| **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc` | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `9386c174` | DLC 平台适配、16 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0/P1/P2 全套 64K 优化、完整 DFly（VL/概率采样/图融合/单核异步纠偏） |
-| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `60814a074` | 累计新增 45 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 新增 8 个 64K/DFly/异步纠偏融合核；算子库共 3,134 核，既有 6,266 blob 零变更） |
+| **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `f8ef946e`（已 rebase 至 `main` `36b3d696`） | DLC 平台适配、16 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0/P1/P2 全套 64K 优化、完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `b612be785`（已 rebase 至 `main` `b10bd8686`） | 累计新增 45 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 新增 8 个 64K/DFly/异步纠偏融合核），并合入上游 `#9055` W4A16 MoE / `#6208` TYD BF16 MatMul / `#8986` RoPE 等更新；算子库共 **3,149** 核 |
+| **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
-> **说明**：新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，**无需改动或重编 `pytorch`（`torch-cl`）仓库**。
+> **说明**：Hy4 新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，无需在 `pytorch` 仓维护 Hy4 私有分支；仅需确保 `pytorch` 处于配套的 `origin/main`（`>= f9a6e4dad8`）。
 
 ---
 
@@ -60,6 +61,12 @@ git -C vllm-cl checkout -B hy4-flash-release origin/hy4-flash-release
 # 3) DLC_Custom_Kernel
 git -C DLC_Custom_Kernel fetch origin hy4-flash-release
 git -C DLC_Custom_Kernel checkout -B hy4-flash-release origin/hy4-flash-release
+
+# 4) pytorch (torch-cl，需同步至 origin/main >= f9a6e4dad8 以匹配上游 ABI)
+git -C pytorch fetch origin main
+git -C pytorch checkout main && git -C pytorch merge --ff-only origin/main
+# 若容器内原有 pytorch 旧于 f9a6e4dad8，执行 Release 增量重编安装（切勿直接跑 build.sh，避免触发 DEBUG=1 全量重编）：
+cd /root/workspace/pytorch/build && ninja -j $(nproc) install
 ```
 
 全新机器克隆：
@@ -97,11 +104,11 @@ ninja -j $(nproc) install
 
 ```bash
 strings /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so | grep -E \
-  "custom_ihc_(pre_rmsnorm|head)_3072|custom_hy4_(window_indices|indexpool_select_topk|indexpool_update|engram_ngram_hashes|engram_gated_update)" \
+  "custom_ihc_(pre_rmsnorm|head|boundary)_3072|custom_hy4_(window_indices|indexpool_select_topk|indexpool_update|engram_ngram_hashes|engram_gated_update|dfly_prepare|swa_prefill_576|dsa_shared_kv_q6_576|dsa_prefill_group_union_576|async_spec_prepare)" \
   | sort -u
 ```
 
-应能看到全部 7 个自研融合算子符号名，以及 `sparse_attention_kv_cache_bf16_h*_topk2176*`。
+应能看到全部 15 个 Hy4/iHC 自研设备端融合算子符号名（含基础 7 核 + P1/P2 新增 8 核），以及 30 个 `sparse_attention_kv_cache_bf16_h*_topk2176*`（算子库总计 3,149 核）。
 
 ### 2.3 编译安装 `vllm` 与 `vllm-cl`（含 `vllm_cl_C` C++ 扩展）
 
@@ -455,10 +462,10 @@ PY=/root/workspace/.venv/bin/python
 cd /root/workspace/vllm-cl
 PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
 VLLM_PLUGINS=dlc,dlc_patches \
-/root/workspace/.venv/bin/pytest -q tests/test_glm5*.py tests/test_glm53*.py
+/root/workspace/.venv/bin/pytest -q tests/test_glm5*.py tests/test_punica_dlc.py
 ```
 
-预期基线：**407 passed, 11 skipped**（3 个既有 MHC BF16 1–2 ULP 逐位比对差异，无新增失败）。
+预期基线：**409 passed, 11 skipped**（其中上游新合入的 `test_punica_dlc.py` 2/2 通过；仅含 3 个既有上游 MHC post BF16 1–2 ULP 逐位比对差异，无新增失败）。
 
 ---
 
@@ -718,16 +725,16 @@ VLLM_PLUGINS=dlc,dlc_patches \
 
 所有请求共享同一份 ~62,208 tokens 前缀 KV（独立后缀 ~3,306 tokens），`chunk=4096`，零 Profiler 开销（`BENCH_PROF=0`）：
 
-| 压测项 | M10 基线（`N=5`） | P0+P1（`N=5` 同步） | P0+P1（`N=3` 同步） | **P2 同步 `O2/O3`（`N=5`）** | **P2 融合异步 `O3`（`N=5`）** | 相对 M10 / P0+P1 累计提升 |
+| 压测项 | M10 基线（`N=5`） | P0+P1（`N=5` 同步） | P2 同步 `O2/O3`（rebase 前） | P2 融合异步 `O3`（rebase 前） | **P2 + 上游 `main` 同步 `O2`（当前分支）** | 相对 M10 / P0+P1 累计提升 |
 |---|---:|---:|---:|---:|---:|---:|
-| **COLD 64K Prefill**（65,515 in + 16 out） | `44.46 s` | `34.41 s` | `34.38 s` | **`31.66 s`** | `33.37 s` | **-12.80 s（-28.8% vs M10 / -8.0% vs P0+P1）** |
-| **WARM C=1**（95% 命中 + 512 out） | `17.48 s`（`29.29 tok/s`） | `12.88 s`（`39.74 tok/s`） | `13.77 s`（`37.18 tok/s`） | `11.76 s`（`43.53 tok/s`） | **`11.52 s`（`44.45 tok/s`）** | **+51.8% vs M10 / +11.9% vs P0+P1** |
-| **WARM C=2**（95% 命中 + 1024 out） | `19.84 s`（`51.61 tok/s`） | `15.76 s`（`64.99 tok/s`） | `15.02 s`（`68.16 tok/s`） | **`13.11 s`（`78.08 tok/s`）** | `14.83 s`（`69.07 tok/s`） | **+51.3% vs M10 / +20.1% vs P0+P1 N=5** |
-| **WARM C=4**（95% 命中 + 2048 out） | `31.68 s`（`64.65 tok/s`） | `25.46 s`（`80.44 tok/s`） | `24.69 s`（`82.94 tok/s`） | **`23.14 s`（`88.49 tok/s`）** | `23.43 s`（`87.42 tok/s`） | **+36.9% vs M10 / +10.0% vs P0+P1 N=5** |
+| **COLD 64K Prefill**（65,515 in + 16 out） | `44.46 s` | `34.41 s` | `31.66 s` | `33.37 s` | **`31.33 s`** | **-13.13 s（-29.5% vs M10 / -9.0% vs P0+P1）** |
+| **WARM C=1**（95% 命中 + 512 out） | `17.48 s`（`29.29 tok/s`） | `12.88 s`（`39.74 tok/s`） | `11.76 s`（`43.53 tok/s`） | `11.52 s`（`44.45 tok/s`） | **`11.33 s`（`45.17 tok/s`）** | **+54.2% vs M10 / +13.7% vs P0+P1** |
+| **WARM C=2**（95% 命中 + 1024 out） | `19.84 s`（`51.61 tok/s`） | `15.76 s`（`64.99 tok/s`） | `13.11 s`（`78.08 tok/s`） | `14.83 s`（`69.07 tok/s`） | **`12.88 s`（`79.48 tok/s`）** | **+54.0% vs M10 / +22.3% vs P0+P1** |
+| **WARM C=4**（95% 命中 + 2048 out） | `31.68 s`（`64.65 tok/s`） | `25.46 s`（`80.44 tok/s`） | `23.14 s`（`88.49 tok/s`） | `23.43 s`（`87.42 tok/s`） | **`23.05 s`（`88.84 tok/s`）** | **+37.4% vs M10 / +10.4% vs P0+P1** |
 
-> **选型说明（P2 实测结论）**：
-> - **通用推荐**：**同步调度（`--no-async-scheduling`）+ `N=5` + `O2`/`O3`**，在 Cold 64K（`31.66s`）、C=2（`78.08 tok/s`，单流 `39.04 tok/s`）与 C=4（`88.49 tok/s`）均取得最优，且 P2 后 `N=5` 已在全并发档位反超 `N=3`（P2 `N=3` 实测 C=2 `14.88s` / C=4 `23.33s`）。
-> - **单流极致低延迟**：**融合异步调度（`--async-scheduling`）+ `DLC_SYN_COPY_ASYNC=O3` + `DLC_HY4_FUSED_ASYNC_SPEC=1` + `N=5`**，Warm C=1 端到端低至 **`11.52 s`（`44.45 tok/s`）**，且已在 VL 多模态 + 概率采样 + FULL 图（`smoke_dfly_vl_prob.py`）下 100% 验证通过。
+> **选型说明（P2 + 上游 `main` 同步后实测结论）**：
+> - **通用推荐（全并发全档最优）**：**同步调度（`--no-async-scheduling`）+ `N=5` + `O2`/`O3`**。rebase 合入上游 `#9055` W4A16 MoE、`#6208` TYD BF16 MatMul、`#8986` RoPE 及 `#268` MLA `BMTRANS` 优化后，同步 `O2` 在 Cold 64K（**`31.33s`**）、Warm C=1（**`11.33s / 45.17 tok/s`**）、C=2（**`12.88s / 79.48 tok/s`**）与 C=4（**`23.05s / 88.84 tok/s`**）全档刷新纪录，且贪心输出逐字一致。
+> - **融合异步备选**：**融合异步调度（`--async-scheduling`）+ `DLC_SYN_COPY_ASYNC=O3` + `DLC_HY4_FUSED_ASYNC_SPEC=1` + `N=5`**，已在 VL 多模态 + 概率采样 + FULL 图（`smoke_dfly_vl_prob.py`）下 100% 回归通过；如需在异步模式下进一步追平 C=2/C=4，详见 P3 优化计划（Engram 异步补齐 + Ping-Pong 双缓冲）。
 
 ---
 
@@ -750,7 +757,10 @@ VLLM_PLUGINS=dlc,dlc_patches \
 3. **导入报 `No module named 'vllm_cl.vllm_cl_C'` 或缺少 `torch.ops._C_dlc.hy4_*`**
    - 原因：未在当前 `vllm-cl` 目录编译 C++ 扩展，或运行目录正好在 `/root/workspace/vllm` 导致 Python 优先导入了未编译源码目录。
    - 解决：按 2.3 节执行 `setup.py build_ext --inplace`（或重打 wheel），并始终先 `cd /tmp` 再启动服务。
-4. **验证 DFly 实际接受率**
+4. **运行时报 `convert_req_index_to_global_index() takes from 3 to 4 positional arguments but 5 were given`**
+   - 原因：容器内 `pytorch`（`torch-cl`）版本落后于 rebased 后的 `vllm-cl`/`DLC_Custom_Kernel`（旧版 `17c895e853` 缺少上游 `#2346` 的 5 参 ABI）。
+   - 解决：按 2.1 节第 4 步将 `/root/workspace/pytorch` fast-forward 至 `origin/main`（`>= f9a6e4dad8`），在 `build/` 目录执行 `ninja -j $(nproc) install` 增量安装 Release 版 PyTorch，然后按 2.3 节重编 `vllm_cl_C`。
+5. **验证 DFly 实际接受率**
    - 临时加 `DLC_DFLY_STATS=1` 跑一小批真实对话请求后优雅退出服务（`kill -TERM`），日志末尾会打印类似：
      `[DLC-DFLY] steps=... reqs=... drafted=... accepted=... accept_rate=0.3386 mean_accepted=1.69 pos_accept=[0.6818, 0.447, 0.2866, 0.1509, 0.1269]`。
 
