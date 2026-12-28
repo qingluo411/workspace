@@ -14,9 +14,16 @@ P1。目标版本为 Qwen4 TYD QSA 性能里程碑，期望 2027-01-19 前完成
 
 ## 背景与功能说明
 
-Qwen4 QSA 先计算 indexer score，再调用 `torch.dlc_vllm_kpool_select_topk` 选 group，随后整理 tail/page table、gather KV tile，最后调用 `torch.dlc_sparse_attention_kv_cache` 做 sparse softmax 和 weighted V。GLM 的 KPool 64K 优化提交显示 top-k、page gather 和 sparse attention 是混合 profile 的热点。Qwen4 当前在 Python 层存在多个小 tensor 和中间 layout 转换，因此需要算子团队先评估端到端融合边界。
+**2026-12-28 修订（对接 Phase 2 Task 2.2/2.3 与新建 `P0-07`，原 GitHub Issue 同步评论更新）**：  
+真机 `klog`（`prof-final-261228-C7htBZ`）显示：
+- `custom_vllm_kpool_select_topk` 在 64K 预热占 **`2.65 s`（3.0%）**、4c 2K 后缀占 **`0.56 s`（4.1%）**、4c 解码占 **`2.31 ms`（Roofline `0.21 ms`，慢 11×）** + Proposal 图 `0.57 ms`。
+- 同时 `SparseReplay.complete` 为支持回滚而执行非原地 `custom_index_copy_bf16`，每步在 Target（`0.93 ms`）+ Proposal（`0.27 ms`）共额外耗费 **`1.20 ms` / `173 MB`** 复制整张 17.3 MB 压缩键池，仅为了更新 4 行。
+- 预填充与解码的稀疏注意力分块 MXU 化与 Paged KV 直读已拆出为高优 **`P0-07`（`P0_qwen4_qsa_block_sparse_attention.md`）**；本需求聚焦 **KPool TopK 自身提速 + `bank + patch` 零拷贝读取 + 与 `P0-07` 的渐进管线融合**：
+  1. **`bank + patch` 零拷贝压缩键读取（联动 `P1-02`）**：允许 KPool 接收只读压缩键池 `keys` + 本步新完成的 `[B, 128]` patch 行及槽位 `key_rows`/`key_valid` 直接打分，彻底消除每步 `1.20 ms` / `173 MB` 的 `index_copy_bf16` 同时 100% 保持 `keys` 只读回滚安全。
+  2. **解码共享前缀 4 请求合并打分**：共享前 240 页（15,360 压缩键）只从 HBM 读 1 次供 4 请求（16 queries）共享打分，HBM 带宽降 4×、MXU `M` 扩 4×。
+  3. **预填充 `Tm=32` 批打分与两级粗筛排序**：增大 `kpool_score_pools_batch` 批宽（`M=128` 喂满 MXU）并优化 16K 排序（64K KPool 由 `2.65 s` 降至 `≤ 0.8 s`）。
 
-本需求不预设必须把所有阶段合并。算子团队应提交至少两种方案的 profile。方案 A 融合 group score、top-k、page gather。方案 B 在 A 的基础上继续融合 sparse softmax 和 weighted V。若融合会损害图复用或数值稳定性，应保留分段实现。
+本需求继续保留渐进 A/B 评估法：方案 A 融合 group score（含 `bank+patch`）、top-k、paged/packed 索引转换；方案 B 在 A 与 `P0-07` 基础上评估是否继续融合 sparse softmax 与 weighted V。若融合损害图复用或数值稳定性，则保留分段实现。
 
 ## 期望 API 与函数签名
 
@@ -70,7 +77,8 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 
 - [ ] A/B 方案都有可复现 profile
 - [ ] selected pages 和 attention output 满足精度要求
-- [ ] 在至少一个 32K 或 64K 负载上端到端吞吐提升 10%
+- [ ] 解码 10 层 `vllm_kpool_select_topk` 由 **`2.31 ms` 降至 `≤ 0.8 ms`**，且配合 `bank + patch` 消除 Target+Proposal 共 **`1.20 ms`** `index_copy_bf16`
+- [ ] 64K 预填充 KPool 由 **`2.65 s` 降至 `≤ 0.8 s`**（4c 2K 后缀 `0.56 s → ≤ 0.2 s`）
 - [ ] graph replay 和 fallback 可用
 - [ ] 任何融合方案都不改变 rejected suffix 和 prefix 语义
 

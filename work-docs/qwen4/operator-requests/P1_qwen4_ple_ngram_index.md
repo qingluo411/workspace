@@ -6,7 +6,9 @@
 
 ## 优先级
 
-P1。目标版本为 Qwen4 TYD PLE 优化里程碑，期望 2027-01-12 前提供可选接入版本。
+**P1（Phase 3 Task 3.1 关键解锁项；2026-12-28 修订，原 GitHub Issue 同步评论更新）**。  
+- **核心战略价值更新**：截至 Batch 6，`SparseReplay.prepare` 已通过 `_dlc_num_computed_mirror` 与 `_qwen4_cpu_pages` 完全摆脱 GPU D2H；当前每步解码中**唯一迫使 `AsyncSegments` 对草稿 `input_ids` 做 D2H 读回的只剩 CPU 端 PLE N-gram hash（`decode_ngram_ids`）**。
+- 本算子与 `P0-05` 配套将 N-gram 哈希与奇偶/分片路由下沉至设备端直接消费 GPU `input_ids` 与设备 `history` 后，可**彻底移除 `execute_model` 中最后一道 `input_ids` D2H 同步屏障**，解锁真正零气泡的全异步 Target/Proposal 流水线（目标输入应支持直接读取设备端 `input_ids` 与 `history`）。
 
 ## 算子名称
 

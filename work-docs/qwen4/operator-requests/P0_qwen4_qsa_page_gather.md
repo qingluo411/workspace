@@ -6,7 +6,10 @@
 
 ## 优先级
 
-P0。目标版本为 Qwen4 TYD TP4 QSA 稳定优化里程碑，期望 2027-01-05 前提供可接入版本。
+**P2（按需过渡；2026-12-28 修订，原 GitHub Issue 同步评论更新）**。  
+- **共享前缀解码已由框架侧解决**：Batch 5 引入双侧 `SharedKVPool` 持久打包池，已将 4c 共享前缀解码的 10 层 Target KV 收集从 `8.36 ms` 降至 **`0.25 ms`**（`index_put_`），Proposal 收集从 `6.01 ms` 降至 **`0.15 ms`**。
+- **剩余适用范围（非共享 64K 盲区）**：对于**4 路互不共享的 64K 并发解码**或**共享+冷请求混批回退（如 M7 `5a`）**，`SharedKVPool` 不触发，仍存在 Target `8.36 ms` + Proposal `6.01 ms` = **`14.4 ms`** 收集开销。
+- **与新建 `P0-07` 的衔接**：推荐在 Phase 2 `P0-07`（`P0_qwen4_qsa_block_sparse_attention.md`）中直接实现稀疏注意力核 **Paged KV 直读**，从而在共享、非共享及预填充三条路径上统一退役 materialized page gather；仅当 `P0-07` 短期沿用 packed KV 接口时，继续实施本需求的 `_replay` 入口兜底非共享 64K 场景。
 
 ## 算子名称
 

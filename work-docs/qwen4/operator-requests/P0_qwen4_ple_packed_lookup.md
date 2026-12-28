@@ -6,7 +6,9 @@
 
 ## 优先级
 
-P0。目标版本为 Qwen4 TYD PLE 性能里程碑，期望 2027-01-05 前提供可接入版本。
+**P1（2026-12-28 修订，调整至 Phase 3 Task 3.1 与 `P1-01` 配套落地，原 GitHub Issue 同步评论更新）**。  
+- **框架侧进展与 DLC 硬件坑点记录**：第三批曾尝试将 `[rows, 2, 128]` 重塑为 `[rows*2, 128]` 直接寻址，在 TYD 真机物理行填充下触发 **19.07 GiB 视图重排 OOM**；随后改为无分支加权 `first * w0 + second * w1`，已彻底消除 64K 预填充中 `4.68 s` 的 `where_bf16` 热点。
+- **本算子剩余价值**：当前 64K 预热中 `custom_embedding_dense` 仍占 **`432 ms`**（2K 后缀 `56.8 ms`），解码中占 `0.19 ms`；在 Phase 3 与 `P1-01`（`qwen4_ple_ngram_index`）配套落地后，可直接消费设备端生成的 N-gram 索引，共同消除 `execute_model` 中读回 `input_ids` 的 D2H 同步并避免任何大视图 reshape。
 
 ## 算子名称
 

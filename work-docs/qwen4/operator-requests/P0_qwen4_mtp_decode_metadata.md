@@ -6,7 +6,9 @@
 
 ## 优先级
 
-P0。目标版本为 Qwen4 TYD TP4 MTP3 优化里程碑，期望 2026-12-30 前提供可接入版本。
+**P1（2026-12-28 修订，调整至 Phase 3 Task 3.1，建议与 `P0-03`、`P2-01` 合并实现，原 GitHub Issue 同步评论更新）**。  
+- **阶段定位与当前实测 Host 占比**：在 Phase 1+2 解决 GDN（`77.0 ms`）与 QSA（`6.6 ms`）设备大头前，本项对端到端加速比有限；待 Phase 1+2 完成后，图外 Host 准备（当前约 **`27–29 ms`**：其中 `dec_sparse_prepare 2.93 ms`、`dec_buf_commit 3.00 ms`、`prop_stage_sparse 2.36 ms`、`prepare_inputs + build_attn_meta 3.02 ms`、图提交与同步 `~6 ms`）将跃升为第一瓶颈，需通过本算子 + `P0-02` + `P1-01` + `P1-05` 一并压至 **`4–7 ms`**。
+- **TYD/DLC 硬件红线补充**：所有 metadata 刷新与 H2D 均必须在**默认流**完成，禁止创建独立 H2D 侧流与默认流上的 4 卡 RDMA 图并发（已实证会触发 4 卡硬件锁死），亦不要在 host 侧拼装非零偏移 `uint8` 缓冲做设备内 D2D 分发（慢 ~2×）。
 
 ## 算子名称
 

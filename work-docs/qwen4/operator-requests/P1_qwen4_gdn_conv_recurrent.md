@@ -6,17 +6,25 @@
 
 ## 优先级
 
-P1。目标版本为 Qwen4 TYD GDN 性能里程碑，期望 2027-01-19 前提供可选接入版本。
+**P0（最高；2026-12-28 由原 P1-04 升级，不新建 Issue，原 GitHub Issue 同步评论更新）**。对应 `2026-12-28` 分阶段优化计划 **Phase 1 Task 1.1 & Task 1.1b**（预填充 `chunk_gated_delta_rule` 拆为独立 `P0-06`）。
 
 ## 算子名称
 
-建议使用 `torch.ops._C_dlc.qwen4_gdn_conv_recurrent`。
+1. **Step 1（Task 1.1 · 优先落地，原位替换零上层改动）**：重写既有 `custom_fused_sigmoid_gating_delta_rule_update`（`DLC_Custom_Kernel/dlc_kernels/vllm/fused_sigmoid_gating_delta_rule_update.cpp`）。
+2. **Step 2（Task 1.1b · 端到端融合）**：`torch.ops._C_dlc.qwen4_gdn_conv_recurrent`（在 Step 1 之上继续融合 `causal_conv1d_update`、`silu` 与 recurrent update）。
 
 ## 背景与功能说明
 
-Qwen4 GDN 路径先对 mixed QKV 做 split，再执行 causal Conv1D，准备 gate 和 delta 参数，调用 gated delta recurrent update，最后写回 state page。当前 `text.py`、vLLM fused recurrent op 和 Qwen4 metadata 之间存在多次 view、copy、metadata launch 和 state writeback。MTP verification、packed prefill 和 mixed batch 还会走不同的 Python 编排。
+**2026-12-28 修订（真机 `klog` 与算子源码根因定位）**：  
+在当前 `final` 代码（`prof-final-261228-C7htBZ`）的 4c MTP3 解码（16 tokens）中，`custom_fused_sigmoid_gating_delta_rule_update`（30 层）单项耗时 **`77.04 ms`**，占整个 Target Graph（`120.7–123.5 ms`）的 **63.8%**、端到端步长（`150.8 ms`）的 **51.1%**，而单卡总状态读写仅 `0.157 GB`（Roofline 下限 **`0.19 ms`**，实际慢 **405×**），且从 C=1（`19.2 ms`）到 C=4（`77.0 ms`）呈 **4.01× 严格线性膨胀**。源码逐行审计确认三大致命缺陷：
 
-目标是提供一个可选的 end-to-end GDN kernel，减少中间 tensor 和 state page 往返。算子团队需要保留分段 conv/recurrent 路径作为 reference 和 fallback。该需求不包含 state metadata pack，后者由 P0-03 负责。
+1. **VPU 利用率仅 12.5%、零 MXU**：`fused_sigmoid_gating_delta_rule_update.cpp:356–363` 内循环使用 `v_f32_ld_tnsr_st_msk(0, row, 1, 1)`（**`mask=1`，仅用 8 个 subcore 中的 1 个**），每 `(token, head)` 串行执行 256 次 `v_f32_sum_b`。
+2. **`fast_inputs` 恒为 `false`，退化到标量 `StridedTensor` 路径**：第 192 行 `contiguous_rows` 要求 `dim0_padded == dim0`，而 DLC 真机上 `q/k/v/out`（`dim0=128, padding_bytes=256, dim0_padded=256`）与 `a/b`（`dim0=8, padding_bytes=496`）均不满足，导致每个 token 退化到 SMEM 标量循环，每写一个输出元素都要做 32-bit 软件逐位除法 `quotient` 与同步 `HBM↔SMEM` DMA。
+3. **无批量输入加载与 VMEM 双缓冲**：4 seq × 4 token × 8 HV 全串行逐行阻塞 DMA，未做 `load_state(next) || compute(curr) || store_state(prev)` 流水重叠。
+
+**分步改造要求**：
+- **Step 1（Task 1.1）**：先直接重写 `custom_fused_sigmoid_gating_delta_rule_update`：修复 `dim0_padded` 判定、一次 bulk DMA 预加载 16 tokens 的 `q/k/v/a/b`、改用满 8-subcore VPU（`mask=255`，参考 `fused_sigmoid_gating_delta_rule_update_token.cpp` 的 `vv += 8`）或 MXU `128×128` 矩阵化、输出由 VMEM 直写 HBM、按 `(seq, hv)` 在双 XYS 做 VMEM 状态双缓冲。单步即可将 4c 解码从 `150.8 ms` 直接压至 `~78 ms`（提速 ~2×）。
+- **Step 2（Task 1.1b，原 `P1-04` 融合设计）**：Step 1 把 recurrent 压至 `3–4 ms` 后，当前 `2.22 ms` 的 `custom_causal_conv1d_update`（30 层 × `74 µs`）将占到 GDN 解码的 ~35%–40%；通过 `qwen4_gdn_conv_recurrent` 在 VMEM 内融合 conv1d_update、silu、gate 与 recurrent update，可省去 30 层中间 `mixed_qkv` HBM 往返并再回收 **`~2.0 ms/步`**。该需求不包含 state metadata pack（由 `P0-03`/`P0-01` 负责），也不包含预填充 `chunk_gated_delta_rule`（已拆至 `P0-06`）。
 
 ## 期望 API 与函数签名
 
@@ -81,7 +89,8 @@ TYD 四卡。vLLM `d9af2e9ffaf306ccaeaa501430009634eeb9ed96`。vllm-cl `4b9c98bd
 - [ ] 输出和两类 state 与 reference 对齐
 - [ ] rejection、prefix、preemption 场景通过
 - [ ] 1,000 step 状态回放无污染
-- [ ] GDN layer 时间降低 15% 或端到端 decode 吞吐提升 8%
+- [ ] **Step 1（Task 1.1）**：4c MTP3 下 `custom_fused_sigmoid_gating_delta_rule_update` 30 层总耗时由 **`77.04 ms` 降至 `≤ 4.5 ms`**（单层 `≤ 150 µs`，降幅 ≥ 94%），C=1→C=4 显著优于线性
+- [ ] **Step 2（Task 1.1b）**：融合 `causal_conv1d_update` 后 `qwen4_gdn_conv_recurrent` 30 层总耗时 **`≤ 5.0 ms`**（再省 `~2.0 ms`）
 - [ ] 失败时自动走分段 fallback
 - [ ] 提供 ABI、测试、profile 和接入示例
 
