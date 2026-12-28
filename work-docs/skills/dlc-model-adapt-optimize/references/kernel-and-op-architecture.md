@@ -22,7 +22,8 @@
   2. `pytorch`（仅在 `origin/main` 有更新时）：`git merge --ff-only origin/main && cd build && ninja -j $(nproc) install`
      - **致命避坑**：**切勿直接运行 `/root/workspace/pytorch/build.sh`**！该脚本默认设置 `DEBUG=1`，会触发漫长的全量 Debug 重编并拖垮推理性能。先用 `grep CMAKE_BUILD_TYPE build/CMakeCache.txt` 确认为 `Release`，再直接 `ninja install`。
   3. `vllm-cl`：`CMAKE_BUILD_TYPE=Release COMPILE_CUSTOM_KERNELS=1 VLLM_DLC_MODE=legacy python setup.py build_ext --inplace`
-- **发布分支洁净原则**：
+- **发布分支洁净与同步原则**：
+  - **每次推送前先 rebase 最新 `origin/main`**：推送发布分支前必须先执行 `git fetch origin && git rebase origin/main` 同步上游最新主干（若 rebase 后涉及新增/修改算子，需增量重编验证后再 `git push --force-with-lease`），避免发布分支滞后主干产生大面积冲突；
   - 提交前用 `git status` 检查工作区，切勿把机器上遗留的其它模型未跟踪文件（如 GLM-5.3 的 `kda_fused_chain.cpp` 等）混入目标模型分支；
   - 用 `nm -D /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so | grep ...` 验证新核符号已导出，并与备份库核对既有算子 blob 无意外修改。
 
