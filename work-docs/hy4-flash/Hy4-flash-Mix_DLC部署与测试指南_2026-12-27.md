@@ -33,8 +33,8 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `f8ef946e`（已 rebase 至 `main` `36b3d696`） | DLC 平台适配、16 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0/P1/P2 全套 64K 优化、完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
-| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `b612be785`（已 rebase 至 `main` `b10bd8686`） | 累计新增 45 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 新增 8 个 64K/DFly/异步纠偏融合核），并合入上游 `#9055` W4A16 MoE / `#6208` TYD BF16 MatMul / `#8986` RoPE 等更新；算子库共 **3,149** 核 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `04f0a9cd`（已 rebase 至 `main` `36b3d696` + P3A/3B/3C） | DLC 平台适配、21 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P3 全套 64K 优化（Sandwich iHC、VPU 去重 DSA、MLA QKV+Norm/SigMul/pos-i32 融合、异步 Prefill CPU Engram + 合并 D2H），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `9b96dbc39`（已 rebase 至 `main` `b10bd8686` + P3 5 核） | 累计新增 50 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 8 核 + P3 新增 5 核：`ihc_sandwich_boundary_3072` / `hy4_engram_ngram_hashes_v2` / `hy4_dsa_bitmap_union_576` / `hy4_mla_qkv_split_norm` / `hy4_sigmoid_gate_mul_inplace`），并合入上游 `#9055` / `#6208` / `#8986`；算子库共 **3,154** 核 |
 | **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
 > **说明**：Hy4 新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，无需在 `pytorch` 仓维护 Hy4 私有分支；仅需确保 `pytorch` 处于配套的 `origin/main`（`>= f9a6e4dad8`）。
@@ -244,6 +244,15 @@ print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelR
 | `DLC_HY4_INDEXPOOL_V2` | `1` | **[P2]** `hy4_indexpool_select_topk_v2`：线性头权预合并（GEMM 计算量降 16×，64K 1.48× 提速） |
 | `DLC_HY4_MOE_PREFILL_PERMUTE` | `1` | **[P2]** W4A16 MoE 长 Prefill（`T≥2048`）复用 `moe_permute_workspace`（T=3328 1.21×，比特一致） |
 | `DLC_HY4_FUSED_ASYNC_SPEC` | `1` | **[P2]** `hy4_async_spec_prepare`：异步投机 35+ 图外纠偏/漂移/scatter 算子融合单核（单卡 7.6×，解锁 DFly + `--async-scheduling` + `O3`） |
+| `DLC_HY4_FUSED_SANDWICH_IHC` | `1` | **[P3]** `ihc_sandwich_boundary_3072`：将 79/84 处层间 Sandwich RMSNorm 就地并入 iHC 边界 VMEM（零 HBM 往返） |
+| `DLC_HY4_ENGRAM_HASH_V2` | `1` | **[P3]** `hy4_engram_ngram_hashes_v2`：有符号安全 Barrett + 批量 DMA + 8 行 SMEM→HBM 写回（100% 比特一致） |
+| `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM` | `1` | **[P3]** 异步调度下对纯 Prefill 步启用 CPU Engram Hash 预计算（补平异步 COLD 64K 缺口） |
+| `DLC_HY4_MERGE_ASYNC_D2H` | `1` | **[P3]** 异步调度下合并采样/投机输出 D2H 流与 pinned `O3` 回传 |
+| `DLC_HY4_DSA_BITMAP_UNION` | `1` | **[P3]** `hy4_dsa_bitmap_union_576`：1024-wide VPU 7 轮 Segmented-OR + Run-End 位图去重 DSA 核（`t_q≥32` Prefill 4K–64K 全面 1.82×–2.63× 加速；仅限 Hy4 pool-4 模型，不触发 GLM5） |
+| `DLC_HY4_DSA_BITMAP_MIN_SEQLEN` | `0` | **[P3]** `hy4_dsa_bitmap_union_576` Prefill 启用的最小上下文长度门限（默认 `0` 覆盖 4K–64K 全程） |
+| `DLC_HY4_FUSED_MLA_QKV_NORM` | `1` | **[P3]** `hy4_mla_qkv_split_norm`：47 层融合 `qkv.split + q/kv 双 RMSNorm + contiguous k_pe`（支持 `q=1024/1536`，2.93×–6.40×） |
+| `DLC_HY4_FUSED_SIGMOID_GATE_MUL` | `1` | **[P3]** `hy4_sigmoid_gate_mul_inplace`：47 层 4 路交错 V0/V1 快速 Sigmoid 就地门控乘（零中间张量分配，64K C=1 净提速 +10.8%） |
+| `DLC_HY4_CACHE_POS_I32` | `1` | **[P3]** `HYV4FlashModel` / `HYV4DFlyModel` 单步 `pos_i32` 单次转换缓存（47+12 层 59 次 cast 压至 2 次，FULL 图安全） |
 | `DLC_HY4_FUSED_GATED_MLA` | `0` | 默认关闭（该核采用行主序+固定 `ah=16` 分块，实测慢于列主序 GEMM + `fused_sigmoid_gate_mul`） |
 | `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持 `0`**） |
 | `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅调试用） |
@@ -718,23 +727,23 @@ VLLM_PLUGINS=dlc,dlc_patches \
 | **`vllm serve` 3K 长提示 TTFT**（3,233 tok） | — | **1.55 s**（2,089 prefill tok/s） |
 | **`vllm serve` VL 图片 API** | TTFT 343.0 ms, TPOT 39.8 ms | TTFT **340.5 ms**, TPOT **34.2 ms** |
 | **离线 Decode B=1 / B=8 / B=16** | 30.38 / **177.80** / **287.29** tok/s | **47.79**（最高 60.05）/ 168.22 / 228.79 tok/s |
-| **离线长上下文 Prefill（4K / 8K / 16K / 32K，P2 后）** | **1.84 s / 3.57 s / 7.32 s / 15.44 s**（最高 **2,295 tok/s**，较 M10 +31%） | 4K DFly **2.78 s** |
+| **离线长上下文 Prefill（4K / 8K / 16K / 32K，P3 后）** | **1.83 s / 3.21 s / 6.17 s / 12.53 s**（最高 **2,655 tok/s**，较 P2 +15.7% / 较 M10 +52%） | 4K DFly **2.78 s** |
 | **DFly 真实接受率（自然语言 / VL+概率）** | — | **35.41%**（64K `mean=1.77`）/ **42.61%**（VL+概率 `mean=2.13`） |
 
-### 7.2 64K 输入 + 95% 共享前缀命中 + 512 输出（M10 → P0+P1 → P2 8×TYD 实测验收基线）
+### 7.2 64K 输入 + 95% 共享前缀命中 + 512 输出（M10 → P0+P1 → P2+main → P3 8×TYD 实测验收基线）
 
 所有请求共享同一份 ~62,208 tokens 前缀 KV（独立后缀 ~3,306 tokens），`chunk=4096`，零 Profiler 开销（`BENCH_PROF=0`）：
 
-| 压测项 | M10 基线（`N=5`） | P0+P1（`N=5` 同步） | P2 同步 `O2/O3`（rebase 前） | P2 融合异步 `O3`（rebase 前） | **P2 + 上游 `main` 同步 `O2`（当前分支）** | 相对 M10 / P0+P1 累计提升 |
-|---|---:|---:|---:|---:|---:|---:|
-| **COLD 64K Prefill**（65,515 in + 16 out） | `44.46 s` | `34.41 s` | `31.66 s` | `33.37 s` | **`31.33 s`** | **-13.13 s（-29.5% vs M10 / -9.0% vs P0+P1）** |
-| **WARM C=1**（95% 命中 + 512 out） | `17.48 s`（`29.29 tok/s`） | `12.88 s`（`39.74 tok/s`） | `11.76 s`（`43.53 tok/s`） | `11.52 s`（`44.45 tok/s`） | **`11.33 s`（`45.17 tok/s`）** | **+54.2% vs M10 / +13.7% vs P0+P1** |
-| **WARM C=2**（95% 命中 + 1024 out） | `19.84 s`（`51.61 tok/s`） | `15.76 s`（`64.99 tok/s`） | `13.11 s`（`78.08 tok/s`） | `14.83 s`（`69.07 tok/s`） | **`12.88 s`（`79.48 tok/s`）** | **+54.0% vs M10 / +22.3% vs P0+P1** |
-| **WARM C=4**（95% 命中 + 2048 out） | `31.68 s`（`64.65 tok/s`） | `25.46 s`（`80.44 tok/s`） | `23.14 s`（`88.49 tok/s`） | `23.43 s`（`87.42 tok/s`） | **`23.05 s`（`88.84 tok/s`）** | **+37.4% vs M10 / +10.4% vs P0+P1** |
+| 压测项 | M10 基线（`N=5`） | P0+P1（`N=5` 同步） | P2 + 上游 `main` 同步 `O2` | **P3 同步 `O2`（当前分支）** | **P3 同步 `O3`（当前分支）** | **P3 融合异步 `O3`（当前分支）** | 相对 M10 / P2+main 累计提升 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **COLD 64K Prefill**（65,515 in + 16 out） | `44.46 s` | `34.41 s` | `31.33 s` | **`27.40 s`** | `27.42 s` | **`27.37 s`** | **-17.09 s（-38.4% vs M10 / -12.6% vs P2+main）** |
+| **WARM C=1**（95% 命中 + 512 out） | `17.48 s`（`29.29`） | `12.88 s`（`39.74`） | `11.33 s`（`45.17`） | **`11.09 s`（`46.18 tok/s`）** | `11.11 s`（`46.07`） | `11.13 s`（`45.98 tok/s`） | **+57.7% vs M10 / +2.2% vs P2+main** |
+| **WARM C=2**（95% 命中 + 1024 out） | `19.84 s`（`51.61`） | `15.76 s`（`64.99`） | `12.88 s`（`79.48`） | `14.00 s`（`73.12 tok/s`） | `14.06 s`（`72.81`） | **`12.92 s`（`79.28 tok/s`）** | **+53.6% vs M10（异步较 P2 异步 +14.8%）** |
+| **WARM C=4**（95% 命中 + 2048 out） | `31.68 s`（`64.65`） | `25.46 s`（`80.44`） | `23.05 s`（`88.84`） | **`20.59 s`（`99.45 tok/s`）** | `20.72 s`（`98.85`） | **`21.21 s`（`96.55 tok/s`）** | **+53.8% vs M10 / +11.9% vs P2+main** |
 
-> **选型说明（P2 + 上游 `main` 同步后实测结论）**：
-> - **通用推荐（全并发全档最优）**：**同步调度（`--no-async-scheduling`）+ `N=5` + `O2`/`O3`**。rebase 合入上游 `#9055` W4A16 MoE、`#6208` TYD BF16 MatMul、`#8986` RoPE 及 `#268` MLA `BMTRANS` 优化后，同步 `O2` 在 Cold 64K（**`31.33s`**）、Warm C=1（**`11.33s / 45.17 tok/s`**）、C=2（**`12.88s / 79.48 tok/s`**）与 C=4（**`23.05s / 88.84 tok/s`**）全档刷新纪录，且贪心输出逐字一致。
-> - **融合异步备选**：**融合异步调度（`--async-scheduling`）+ `DLC_SYN_COPY_ASYNC=O3` + `DLC_HY4_FUSED_ASYNC_SPEC=1` + `N=5`**，已在 VL 多模态 + 概率采样 + FULL 图（`smoke_dfly_vl_prob.py`）下 100% 回归通过；如需在异步模式下进一步追平 C=2/C=4，详见 P3 优化计划（Engram 异步补齐 + Ping-Pong 双缓冲）。
+> **选型说明（P3A + P3B + P3C 落地后实测结论）**：
+> - **同步 `O2`（`--no-async-scheduling` + `N=5`）**：在 COLD 64K（**`27.40 s`**）、WARM C=1（**`11.09 s / 46.18 tok/s`**）与 WARM C=4（**`20.59 s / 99.45 tok/s`**）上创下全场最高吞吐，且贪心输出逐字一致。
+> - **融合异步 `O3`（`--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3` + `N=5`）**：经 P3-1A/1B/P3-2 补齐后，**COLD 64K 已从 P2 的 `33.37 s` 暴降至 `27.37 s`（反超同步！）**，WARM C=2 从 `14.83 s` 提至 **`12.92 s（79.28 tok/s`）**，WARM C=4 从 `23.43 s` 提至 **`21.21 s（96.55 tok/s`）**，全档位已与同步模式基本拉齐且在 C=2 更稳健。两种模式均已通过 VL + 概率采样 + FULL 图全量门禁。
 
 ---
 
@@ -771,6 +780,7 @@ VLLM_PLUGINS=dlc,dlc_patches \
 - 单独关闭某个 Hy4 融合算子：`DLC_HY4_FUSED_IHC=0` / `DLC_HY4_FUSED_INDEXER=0` / `DLC_HY4_FUSED_WINDOW=0` / `DLC_HY4_FUSED_ENGRAM=0` / `DLC_HY4_DLC_ENGRAM_HASH=0` / `DLC_HY4_FAST_LM_HEAD=0`
 - 单独关闭 P0/P1 新增优化：`DLC_HY4_SWA_GLOBAL_CACHE=0` / `DLC_HY4_FAST_ROUTER=0` / `DLC_HY4_FUSED_DFLY_EH=0` / `DLC_HY4_GLOBAL_INDEXPOOL=0` / `DLC_HY4_FUSED_IHC_BOUNDARY=0` / `DLC_HY4_FUSED_DFLY_PREP=0` / `DLC_HY4_FLASH_SWA_PREFILL=0`
 - 单独关闭 P2 新增优化：`DLC_HY4_FAST_SPEC_PREP=0` / `DLC_HY4_DFLY_GRAPH_PREP=0` / `DLC_HY4_DFLY_SHARED_KV=0` / `DLC_HY4_DSA_MULTI_QUERY=0` / `DLC_HY4_INDEXPOOL_V2=0` / `DLC_HY4_MOE_PREFILL_PERMUTE=0` / `DLC_HY4_FUSED_ASYNC_SPEC=0`
+- 单独关闭 P3 新增优化：`DLC_HY4_FUSED_SANDWICH_IHC=0` / `DLC_HY4_ENGRAM_HASH_V2=0` / `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM=0` / `DLC_HY4_MERGE_ASYNC_D2H=0` / `DLC_HY4_DSA_BITMAP_UNION=0` / `DLC_HY4_FUSED_MLA_QKV_NORM=0` / `DLC_HY4_FUSED_SIGMOID_GATE_MUL=0` / `DLC_HY4_CACHE_POS_I32=0`
 - 关闭 DFly 投机解码：去掉 `--speculative-config`
 - 算子库紧急回退：
   ```bash
