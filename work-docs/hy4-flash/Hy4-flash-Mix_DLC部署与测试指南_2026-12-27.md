@@ -1,7 +1,7 @@
 # Hy4-flash-Mix 在 Chipltech TYD（8×DLC）上的部署与测试指南
 
 > **适用对象**：需要将 `Hy4-flash-Mix` 模型部署到 8×TYD 加速器并提供生产级 OpenAI 兼容服务（支持文本、多模态图片/视频、Prefix Cache、DFly-5 投机解码及概率采样）的研发与测试同事。  
-> **版本日期**：2026-12-27
+> **版本日期**：2026-12-28（P0 + P1 + P2 全量优化已合入版）
 
 ---
 
@@ -33,8 +33,8 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc` | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `ccdf98cb` | DLC 平台适配、8 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、完整 DFly（VL/概率采样/图捕获/异步调度） |
-| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `00b45d28d` | 新增 37 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个 iHC/Indexer/SWA/Engram 融合算子） |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `9386c174` | DLC 平台适配、16 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0/P1/P2 全套 64K 优化、完整 DFly（VL/概率采样/图融合/单核异步纠偏） |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `60814a074` | 累计新增 45 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 新增 8 个 64K/DFly/异步纠偏融合核；算子库共 3,134 核，既有 6,266 blob 零变更） |
 
 > **说明**：新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，**无需改动或重编 `pytorch`（`torch-cl`）仓库**。
 
@@ -170,19 +170,26 @@ for i in range(torch.dlc.device_count()):
     free, total = torch.dlc.mem_get_info(i)
     print(f"  dlc:{i} free={free/1024**3:.2f}/{total/1024**3:.2f} GiB")
 ops = [
+    # 基础 8 核
     "ihc_pre_rmsnorm_3072", "ihc_head_3072", "hy4_window_indices",
     "hy4_indexpool_select_topk", "hy4_indexpool_update",
     "hy4_engram_ngram_hashes_cpu", "hy4_engram_ngram_hashes_dlc",
     "hy4_engram_gated_update",
+    # P1 新增 4 核
+    "hy4_indexpool_select_topk_global", "ihc_boundary_3072",
+    "hy4_dfly_prepare", "hy4_swa_prefill_576",
+    # P2 新增 4 核
+    "hy4_dsa_shared_kv_q6_576", "hy4_dsa_prefill_group_union_576",
+    "hy4_indexpool_select_topk_v2", "hy4_async_spec_prepare",
 ]
 missing = [o for o in ops if not hasattr(torch.ops._C_dlc, o)]
 assert not missing, f"Missing custom ops: {missing}"
-print("All 8 Hy4 custom ops registered OK!")
+print(f"All {len(ops)} Hy4 custom ops registered OK!")
 print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelRegistry.get_supported_archs())
 '
 ```
 
-确认输出：8 张卡均空闲（`~63.87 GiB free`）、`All 8 Hy4 custom ops registered OK!`、`HYV4FlashVL registered: True`。
+确认输出：8 张卡均空闲（`~63.87 GiB free`）、`All 16 Hy4 custom ops registered OK!`、`HYV4FlashVL registered: True`。
 
 ---
 
@@ -248,13 +255,13 @@ Hy4-flash-Mix 在 8×TYD 上提供**投机解码服务（DFly）**与**非投机
 |---|---|---|
 | **典型适用场景** | ① 交互式对话 / Agent / 代码助手（强调低 TPOT）<br>② **中小并发（短上下文 C=1–8；64K 长上下文 C=1–4）**<br>③ 64K 输入 + 95% 共享前缀缓存命中长文本问答 | ① **高并发批处理（C≥16）**、离线批量推理与峰值系统吞吐场景<br>② 极高温度/高随机熵生成（投机接受率偏低时）<br>③ 需极致精简显存（免去 ~1 GiB DFly 草稿权重） |
 | **投机配置** | `--speculative-config '{"method":"dfly","num_speculative_tokens":5,...}'`<br>（P2 后 `N=5` 在 64K C=1–4 全档位均优于 `N=3`，统一推荐 `N=5`） | 不配置 `--speculative-config` |
-| **异步调度开关** | **显式关闭 `--no-async-scheduling`** | **显式开启 `--async-scheduling`** |
-| **`DLC_SYN_COPY_ASYNC`** | **`O2`**（保守推荐；同步调度下 `O3` 亦可用但收益微弱） | **`O3`**（推荐，配合 `--async-scheduling` 让输出 D2H 真正异步不阻塞主线程） |
+| **异步调度开关** | **通用推荐 `--no-async-scheduling`**；单流极致低延迟可选 `--async-scheduling`（P2-3d 已解锁） | **显式开启 `--async-scheduling`** |
+| **`DLC_SYN_COPY_ASYNC`** | 同步用 **`O2` 或 `O3`**（C=2 场景 `O3` 略优）；DFly 融合异步模式**必用 `O3`** | **`O3`**（推荐，配合 `--async-scheduling` 让输出 D2H 真正异步不阻塞主线程） |
 | **Chunked Prefill 预算** | 64K 场景推荐 `--max-num-batched-tokens 4096` | 短/中上下文默认即可；长上下文同样建议 `4096` |
-| **并发与图模式** | `--max-num-seqs 4~16` + `FULL_DECODE_ONLY`（含 DFly 全图） | `--max-num-seqs 32+` + `FULL_DECODE_ONLY` |
+| **并发与图模式** | `--max-num-seqs 4~16` + `FULL_DECODE_ONLY`（含 DFly 融合全图） | `--max-num-seqs 32+` + `FULL_DECODE_ONLY` |
 
-> **为什么两种模式的 `--async-scheduling` 与 `DLC_SYN_COPY_ASYNC` 配置相反？**
-> - **投机服务（DFly）为何推荐 `--no-async-scheduling`**：开启异步调度会触发 `use_async_spec_decode=True`，在当前 DLC 实现下会带来两项高额代价：① 强制关闭 CPU 侧 `hy4_engram_ngram_hashes_cpu` 预计算，退回设备端重算 4 层 Engram Hash；② 每步在图外插入约 10–15 个 Eager 元数据纠偏与 3 轴 M-RoPE `drift` 修正算子。实测 64K 95% 命中 C=1 下，`async=False` 比 `async=True` 快 **+24%（`15.97s` vs `19.80s`）**。因此当前阶段 DFly 务必使用 `--no-async-scheduling`（该瓶颈已纳入 P2-3d 融合计划）。
+> **为什么两种模式的 `--async-scheduling` 与 `DLC_SYN_COPY_ASYNC` 推荐不同？**
+> - **投机服务（DFly）的同步 vs 融合异步选型（P2-3d 落地后）**：P2 新增的 `hy4_async_spec_prepare`（`DLC_HY4_FUSED_ASYNC_SPEC=1`）已将异步投机图外 ~35 个纠偏/M-RoPE 漂移/scatter 算子融合为单核（`7.6×` 提速），配合 `DLC_SYN_COPY_ASYNC=O3` 使 64K **Warm C=1 创下全场最快 `11.52s（44.45 tok/s）`**（反超同步 `11.76s`），且已通过 VL + 概率采样全量验证。不过由于异步模式目前仍会禁用 CPU Engram Hash 预计算（导致 COLD 64K 多耗 `+1.7s`）且多并发存在 1-step 管线滞后与 `prepare_inputs_event` 等待，在 **COLD 64K（`31.66s` vs `33.37s`）** 与 **Warm C=2/C=4（`78.08 / 88.49` vs `69.07 / 87.42 tok/s`）** 上仍以 **`--no-async-scheduling` + `O2`/`O3`** 综合最优（剩余两项异步缺口已纳入 P3-1/P3-2 计划）。
 > - **非投机服务为何推荐 `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`**：非投机路径无 `use_async_spec_decode` 纠偏开销，且单步耗时更短（每步产出 1 token，CPU 调度与采样输出回传占比更高）；配合 `DLC_SYN_COPY_ASYNC=O3`（自动为 `to("cpu", non_blocking=True)` 分配 pinned + 512B 对齐缓冲并走 `try_device_layout_async_d2h`），可将本步输出 D2H / CPU 调度与下一步 DLC 图执行真正重叠，显著提升高并发吞吐。
 
 ### 4.1 方案 A（交互/中小并发默认推荐）：DFly 投机 + 同步调度 + FULL 图 + VL 多模态
@@ -328,7 +335,7 @@ VLLM_PLUGINS=dlc,dlc_patches \
 
 ### 4.3 方案 C（64K 超长上下文 + 95% 共享前缀缓存命中，C=1–4）
 
-针对 **64K 输入 + 512 输出 + 95% 共享前缀缓存命中（C=1–4）** 压力场景，推荐以 **方案 A（DFly + `--no-async-scheduling`）** 为基础，禁用多模态编码器缓存以释放 KV 显存，并将 chunked prefill 预算调大至 `4096`（结合 P1-4 `hy4_swa_prefill_576` 与 P1-1 `hy4_indexpool_select_topk_global` 显著降低 Prefill 耗时）：
+针对 **64K 输入 + 512 输出 + 95% 共享前缀缓存命中（C=1–4）** 压力场景，推荐以 **方案 A（DFly `N=5` + `--no-async-scheduling`）** 为基础，禁用多模态编码器缓存以释放 KV 显存，并将 chunked prefill 预算调大至 `4096`（结合 P1/P2 全套 64K 融合核 `hy4_swa_prefill_576`、`hy4_dsa_prefill_group_union_576`、`hy4_dsa_shared_kv_q6_576`、`hy4_indexpool_select_topk_v2` 及 MoE Prefill Permute 显著降低 Prefill 与 Decode 耗时）：
 
 ```bash
 # 在方案 A 基础上替换/追加以下参数（P2 后统一推荐 N=5；全并发均衡默认用 --no-async-scheduling + O2/O3；若追求极致单流 C=1 低延迟可改为 --async-scheduling + DLC_SYN_COPY_ASYNC=O3）：
@@ -433,12 +440,12 @@ PY=/root/workspace/.venv/bin/python
 
 | 测试脚本 | 覆盖范围 | 运行命令 | 已验证验收标准 |
 |---|---|---|---|
-| `smoke_graph.py` | `FULL_DECODE_ONLY` 图捕获、Prefix Cache 命中、Chunked Prefill、Batch=4 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_graph.py` | 图捕获 ~1s / 0.02 GiB；`PREFIX2 cached 256`；`SHORT ~0.24s`、`CHUNKED ~0.66s`、`BATCH4 ~0.51s`；末尾打印 `DONE` |
-| `smoke_dfly.py` | DFly-5 文本短/中/4K 长上下文（`HELLO32` / `P64_32` / `LONG4K`） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly.py` | `LONG4K ~3.3s`；`accept_rate ~0.28`；末尾打印 `DONE` |
+| `smoke_graph.py` | `FULL_DECODE_ONLY` 图捕获、Prefix Cache 命中、Chunked Prefill、Batch=4 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_graph.py` | 图捕获 ~1s / 0.02 GiB；`PREFIX2 cached 256`；`SHORT ~0.21s`、`CHUNKED ~0.55s`、`BATCH4 ~0.48s`；末尾打印 `DONE` |
+| `smoke_dfly.py` | DFly-5 文本短/中/4K 长上下文（`HELLO32` / `P64_32` / `LONG4K`） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly.py` | `HELLO32 ~1.23s`、`P64_32 ~0.82s`、`LONG4K ~2.78s`；末尾打印 `DONE` |
 | `smoke_dfly_batch.py` | DFly-5 Batch=4 并发 + Prefix Cache 重复命中 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_batch.py` | `REPEAT cached 512 ~0.46s`；`accept_rate ~0.59`；末尾打印 `DONE` |
 | `smoke_vl.py` | VL 图片、图片 Prefix Cache（同图 512 命中、换图 0 命中）、文本、视频 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_vl.py` | `IMG2 cached 512`、`IMGB cached 0`、`TXT2 cached 512`、`VIDEO_SQ` 正常输出；末尾打印 `DONE` |
-| `smoke_dfly_vl_prob.py` | **综合验收**：DFly-5 + FULL 图 + VL 图片/前缀缓存/对话/视频 + 概率采样（`T=0.7, top_p=0.9`）+ 贪心/随机混合批 + VL 概率采样 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py` | 自动断言全部通过并打印 `SMOKE_DFLY_VL_PROB_PASSED`；综合 `accept_rate ~0.42`（`mean_accepted ~2.10`）；亦可加 `DFLY_ASYNC=1` 验证 DFly 异步调度 |
-| `smoke_longctx.py` | 长上下文稀疏 DSA（4K / 8K / 16K / 32K） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_longctx.py --lengths 4096,8192,16384 --max-model-len 20480 --max-num-batched-tokens 2048 --max-tokens 4` | 4K `~2.34s` / 8K `~4.57s` / 16K `~9.42s`（稳定 `~1,750 prefill tok/s`）；末尾打印 `DONE` |
+| `smoke_dfly_vl_prob.py` | **综合验收**：DFly-5 + FULL 图 + VL 图片/前缀缓存/对话/视频 + 概率采样（`T=0.7, top_p=0.9`）+ 贪心/随机混合批 + VL 概率采样 | 同步：`$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py`<br>融合异步：`DLC_SYN_COPY_ASYNC=O3 DFLY_ASYNC=1 $PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py` | 同步与融合异步 `O3` 均须全部断言通过并打印 `SMOKE_DFLY_VL_PROB_PASSED`（含 3D M-RoPE 零竞态核验） |
+| `smoke_longctx.py` | 长上下文稀疏 DSA（4K / 8K / 16K / 32K，覆盖 P2-1B `>=20K` 路由） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_longctx.py --lengths 4096,8192,16384,32768 --max-model-len 36864 --max-num-batched-tokens 4096 --max-tokens 4` | 4K `~1.84s` / 8K `~3.57s` / 16K `~7.32s` / 32K `~15.44s`（最高 `~2,295 prefill tok/s`）；末尾打印 `DONE` |
 
 ### 5.3 跨模型零回归检查（GLM 组件测试）
 
