@@ -1,0 +1,762 @@
+# Hy4-flash-Mix 在 Chipltech TYD（8×DLC）上的部署与测试指南
+
+> **适用对象**：需要将 `Hy4-flash-Mix` 模型部署到 8×TYD 加速器并提供生产级 OpenAI 兼容服务（支持文本、多模态图片/视频、Prefix Cache、DFly-5 投机解码及概率采样）的研发与测试同事。  
+> **版本日期**：2026-12-27
+
+---
+
+## 1. 模型与软硬件环境概览
+
+### 1.1 模型架构特点
+
+- **模型路径**：`/data/models/Hy4-flash-Mix`（`HYV4FlashVLForConditionalGeneration` / `HYV4FlashForCausalLM`，43 个 safetensors 分片）
+- **核心结构**：
+  - 42 层文本主干（`hidden_size=3072`）+ 27 层 ViT 视觉编码器
+  - 混合注意力：12 层压缩索引稀疏 MLA（DSA，32 heads，`compress_ratio=4`，`group_topk=512`）+ 30 层滑窗 MLA（SWA-512，64 heads）
+  - MoE + iHC + Engram：512 路由专家（Top-16，AWQ 4-bit g128）+ 1 共享专家（BF16）+ 4 通道 iHC + 4 层 Engram（`[2, 12, 22, 32]`）+ FP32 `lm_head`（`vocab_size=120832`）
+  - 内置 5 层 **DFly 并行投机解码器**（AWQ 4-bit MLP，共享目标层 `[25, 29, 33, 37, 41]` 的 KV Cache 与索引快照，`index_topk=2176`）
+
+### 1.2 硬件与基础软件要求
+
+| 项目 | 要求 / 已验证版本 |
+|---|---|
+| 加速卡 | 8× Chipltech TYD（`/dev/cltech0..7`，64 GiB HBM/卡，`DLC_TPU_VERSION=2`） |
+| 驱动 / 运行时 | `Driver Version_v26.4.11`（Api 26）、`libsynapse_core.so`、`libdlccl.so` |
+| 开发镜像 | `fast-cr.infraai.top/chipltech/qingluo-tyd-dev:v1` |
+| Python / PyTorch | Python 3.10（`/root/workspace/.venv/bin/python`）、PyTorch 2.5.0（`torch-cl` `17c895e853`，**无需修改 `pytorch` 仓**） |
+| 并行策略 | `TP=8 + EP=8`（`--tensor-parallel-size 8 --enable-expert-parallel`） |
+
+### 1.3 必须使用的代码仓库与分支（共 3 个）
+
+所有源码改动均已推送至远端 **`hy4-flash-release`** 分支：
+
+| 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
+|---|---|---|---|---|
+| **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc` | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `ccdf98cb` | DLC 平台适配、8 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、完整 DFly（VL/概率采样/图捕获/异步调度） |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `00b45d28d` | 新增 37 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个 iHC/Indexer/SWA/Engram 融合算子） |
+
+> **说明**：新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，**无需改动或重编 `pytorch`（`torch-cl`）仓库**。
+
+---
+
+## 2. 从零部署与编译步骤
+
+### 2.1 拉取代码仓库并切换分支
+
+假设工作目录为 `/root/workspace`（如本地已有仓库，直接 `fetch && checkout`）：
+
+```bash
+cd /root/workspace
+
+# 1) vllm
+git -C vllm fetch origin hy4-flash-release
+git -C vllm checkout -B hy4-flash-release origin/hy4-flash-release
+
+# 2) vllm-cl
+git -C vllm-cl fetch origin hy4-flash-release
+git -C vllm-cl checkout -B hy4-flash-release origin/hy4-flash-release
+
+# 3) DLC_Custom_Kernel
+git -C DLC_Custom_Kernel fetch origin hy4-flash-release
+git -C DLC_Custom_Kernel checkout -B hy4-flash-release origin/hy4-flash-release
+```
+
+全新机器克隆：
+
+```bash
+cd /root/workspace
+git clone -b hy4-flash-release git@github.com:ChipLTech/vllm.git
+git clone -b hy4-flash-release git@github.com:ChipLTech/vllm-cl.git
+git clone -b hy4-flash-release git@github.com:ChipLTech/DLC_Custom_Kernel.git
+```
+
+### 2.2 编译并安装 `DLC_Custom_Kernel` 算子库
+
+> **操作前务必先备份当前系统算子库**，以便随时一键回退：
+
+```bash
+cp -f /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so \
+      /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so.bak.$(date +%Y%m%d)
+```
+
+全量编译并安装至 `/usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so`：
+
+```bash
+cd /root/workspace/DLC_Custom_Kernel
+# 方式 1：使用仓库自带构建脚本（只编库并安装，不编 syntests）
+./build.sh -j $(nproc)
+
+# 方式 2：手动 CMake + Ninja（仅构建并安装 libcustom_dlc_perf_lib.so）
+mkdir -p build && cd build
+cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TARGET=LIB ..
+ninja -j $(nproc) install
+```
+
+验证新算子已编译进系统共享库：
+
+```bash
+strings /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so | grep -E \
+  "custom_ihc_(pre_rmsnorm|head)_3072|custom_hy4_(window_indices|indexpool_select_topk|indexpool_update|engram_ngram_hashes|engram_gated_update)" \
+  | sort -u
+```
+
+应能看到全部 7 个自研融合算子符号名，以及 `sparse_attention_kv_cache_bf16_h*_topk2176*`。
+
+### 2.3 编译安装 `vllm` 与 `vllm-cl`（含 `vllm_cl_C` C++ 扩展）
+
+`vllm-cl/CMakeLists.txt` 会自动 glob 编译 `csrc/*.cpp`（含 `csrc/hy4_flash_ops.cpp`）生成 `vllm_cl_C*.so`。提供两种推荐部署方式：
+
+#### 方式 A：源码目录直接编译扩展（开发 / 验证环境推荐，不污染 `.venv`）
+
+```bash
+# 在 /root/workspace/vllm-cl 原地构建 vllm_cl_C*.so
+cd /root/workspace/vllm-cl
+CMAKE_BUILD_TYPE=Release \
+COMPILE_CUSTOM_KERNELS=1 \
+VLLM_DLC_MODE=legacy \
+/root/workspace/.venv/bin/python setup.py build_ext --inplace
+```
+
+运行时通过环境变量挂载源码路径（务必从 `/tmp` 启动，避免导入当前目录同名包冲突）：
+
+```bash
+export PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl
+export VLLM_PLUGINS=dlc,dlc_patches
+```
+
+#### 方式 B：打包隔离 Wheel 并安装（多机分发 / 生产环境推荐）
+
+```bash
+mkdir -p /tmp/hy4-wheel-build/dist
+
+# 1) 构建 vllm wheel
+cd /root/workspace/vllm
+VLLM_TARGET_DEVICE=empty \
+VLLM_VERSION_OVERRIDE=0.30.1rc0+dlc \
+VLLM_SKIP_VERSION_SUFFIX=1 \
+/root/workspace/.venv/bin/python -m pip wheel . --no-build-isolation --no-deps \
+    --wheel-dir /tmp/hy4-wheel-build/dist
+
+# 2) 构建 vllm-cl wheel（内置 vllm_cl_C*.so）
+cd /root/workspace/vllm-cl
+SETUPTOOLS_SCM_PRETEND_VERSION=0.1.dev280+hy4release \
+CMAKE_BUILD_TYPE=Release \
+COMPILE_CUSTOM_KERNELS=1 \
+VLLM_DLC_MODE=legacy \
+/root/workspace/.venv/bin/python -m pip wheel . --no-build-isolation --no-deps \
+    --wheel-dir /tmp/hy4-wheel-build/dist
+
+# 3) 安装到独立目标目录（避免覆盖容器内其它项目的 .venv）
+/root/workspace/.venv/bin/python -m pip install --no-deps --target /opt/hy4-flash-site \
+    /tmp/hy4-wheel-build/dist/vllm-*.whl \
+    /tmp/hy4-wheel-build/dist/vllm_cl-*.whl
+```
+
+使用时将 `PYTHONPATH=/opt/hy4-flash-site` 即可（或在全新专用 venv 中直接 `pip install --no-deps`）。
+
+### 2.4 安装后环境自检（5 秒完成）
+
+```bash
+cd /tmp
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/python -B -c '
+import torch, vllm_cl, vllm_cl.vllm_cl_C
+from vllm.model_executor.models.registry import ModelRegistry
+assert torch.dlc.is_available(), "DLC unavailable"
+print("DLC devices:", torch.dlc.device_count())
+for i in range(torch.dlc.device_count()):
+    free, total = torch.dlc.mem_get_info(i)
+    print(f"  dlc:{i} free={free/1024**3:.2f}/{total/1024**3:.2f} GiB")
+ops = [
+    "ihc_pre_rmsnorm_3072", "ihc_head_3072", "hy4_window_indices",
+    "hy4_indexpool_select_topk", "hy4_indexpool_update",
+    "hy4_engram_ngram_hashes_cpu", "hy4_engram_ngram_hashes_dlc",
+    "hy4_engram_gated_update",
+]
+missing = [o for o in ops if not hasattr(torch.ops._C_dlc, o)]
+assert not missing, f"Missing custom ops: {missing}"
+print("All 8 Hy4 custom ops registered OK!")
+print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelRegistry.get_supported_archs())
+'
+```
+
+确认输出：8 张卡均空闲（`~63.87 GiB free`）、`All 8 Hy4 custom ops registered OK!`、`HYV4FlashVL registered: True`。
+
+---
+
+## 3. 核心环境变量说明
+
+### 3.1 生产必选性能环境变量（强烈建议全部开启）
+
+| 环境变量 | 推荐值 | 作用 |
+|---|---|---|
+| `VLLM_USE_DLC_COL_MAJOR_MATMUL` | `1` | 启用 DLC 列主序 BF16/FP32 GEMM，显著降低线性层与 LM Head 耗时 |
+| `DLC_SYN_GRAPH_CACHE` | `1` | 启用 Synapse 运行时图缓存，消除 Host 构图瓶颈 |
+| `DLC_SYN_COPY_ASYNC` | `O2` 或 `O3`（异步模式必用 `O3`） | H2D/D2H 异步拷贝等级：`O2`=多线程 H2D+同步 D2H；`O3`=`O2`+真正 pinned/512B 对齐异步 D2H。**非投机异步与 DFly 融合异步模式必用 `O3`**；DFly 同步模式 `O2`/`O3` 均已验证稳定（C=2 场景 `O3` 略优） |
+| `DLC_SYN_URING` | `0` | 关闭 io_uring 以稳定多卡并发延迟 |
+| `DLCCL_ORDERED_BF16_ALLREDUCE` | `1` | 保证 8 卡 TP/EP BF16 AllReduce 确定性归约顺序 |
+| `VLLM_PLUGINS` | `dlc,dlc_patches` | 显式启用 DLC 平台与模型补丁插件 |
+| `DLC_TPU_VERSION` | `2` | 指定 TYD 芯片版本（容器默认已设为 2） |
+
+### 3.2 Hy4 融合算子与 DFly 功能/诊断开关
+
+以下优化开关**默认均为开启（`1`）**，仅在排查定位问题时设为 `0` 单独回退：
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `DLC_HY4_FUSED_IHC` | `1` | iHC pre+RMSNorm / post / head 融合算子 |
+| `DLC_HY4_FUSED_INDEXER` | `1` | DSA 压缩索引融合更新与 top-k 筛选 |
+| `DLC_HY4_FUSED_WINDOW` | `1` | SWA-512 滑窗索引设备端融合生成 |
+| `DLC_HY4_FUSED_ENGRAM` | `1` | Engram 门控更新融合算子 |
+| `DLC_HY4_DLC_ENGRAM_HASH` | `1` | 设备端 Engram n-gram 哈希（图捕获与异步调度必需） |
+| `DLC_HY4_FAST_LM_HEAD` | `1` | FP32 列主序 `lm_head` 懒缓存加速（8.2×） |
+| `DLC_DFLY_GRAPH` | `1` | DFly 5 层草稿模型 FULL DLC 图捕获与回放 |
+| `DLC_DFLY_LOCAL_ARGMAX` | `1` | DFly 贪心采样使用局部 argmax 归约（降低词表通信） |
+| `DLC_HY4_SWA_GLOBAL_CACHE` | `1` | **[P0]** 30 层 SWA 全局物理索引跨层复用（仅首层转换 1 次） |
+| `DLC_HY4_FAST_ROUTER` | `1` | **[P0]** 41 层 MoE `router_gate` BF16 列主序权重缓存 |
+| `DLC_HY4_FUSED_DFLY_EH` | `1` | **[P0]** DFly Fusion / HiddenCorrection 接入 `dlc_fused_eh_norm_bf16` |
+| `DLC_HY4_GLOBAL_INDEXPOOL` | `1` | **[P1]** `hy4_indexpool_select_topk_global`：VPU 查表直出全局物理槽位并双写快照 |
+| `DLC_HY4_FUSED_IHC_BOUNDARY` | `1` | **[P1]** `ihc_boundary_3072`：79 处非 Engram 边界 `post+pre+RMSNorm` 三合一融合 |
+| `DLC_HY4_FUSED_DFLY_PREP` | `1` | **[P1]** `hy4_dfly_prepare`：单核合并 DFly 20+ 个准备算子与 5 层 `topk` 组装 |
+| `DLC_HY4_FLASH_SWA_PREFILL` | `1` | **[P1]** `hy4_swa_prefill_576`：30 层 SWA Prefill（含混合批）专用 Flash 核（5.37× 加速） |
+| `DLC_HY4_FAST_SPEC_PREP` | `1` | **[P2]** `_prepare_inputs` / `_calc_spec_decode_metadata` H2D 去重与索引缓存 |
+| `DLC_HY4_DFLY_GRAPH_PREP` | `1` | **[P2]** 将 `hy4_dfly_prepare` 与 5 层 DFly 主体合并捕获进单一 FULL DLC 图（独立非默认流） |
+| `DLC_HY4_DFLY_SHARED_KV` | `1` | **[P2]** `hy4_dsa_shared_kv_q6_576`：DFly 5 层 `W=6` 共享 KV 一次加载（1.86× 提速） |
+| `DLC_HY4_DSA_MULTI_QUERY` | `1` | **[P2]** `hy4_dsa_prefill_group_union_576`：VPU 排序 + 3MB 页流式多查询合并 DSA 核（融合 FP32 sink，64K 2.37× / Verify T=24 1.62×） |
+| `DLC_HY4_DSA_BQ` | `32` | **[P2]** `hy4_dsa_prefill_group_union_576` Prefill 查询分组大小（`32` 满载 128×128 MXU） |
+| `DLC_HY4_DSA_MIN_SEQLEN` | `20480` | **[P2]** Prefill 启用多查询合并 DSA 核的最小上下文长度门限（短上下文 4K–16K 自动走原核，Decode Verify 不受此门限限制） |
+| `DLC_HY4_INDEXPOOL_V2` | `1` | **[P2]** `hy4_indexpool_select_topk_v2`：线性头权预合并（GEMM 计算量降 16×，64K 1.48× 提速） |
+| `DLC_HY4_MOE_PREFILL_PERMUTE` | `1` | **[P2]** W4A16 MoE 长 Prefill（`T≥2048`）复用 `moe_permute_workspace`（T=3328 1.21×，比特一致） |
+| `DLC_HY4_FUSED_ASYNC_SPEC` | `1` | **[P2]** `hy4_async_spec_prepare`：异步投机 35+ 图外纠偏/漂移/scatter 算子融合单核（单卡 7.6×，解锁 DFly + `--async-scheduling` + `O3`） |
+| `DLC_HY4_FUSED_GATED_MLA` | `0` | 默认关闭（该核采用行主序+固定 `ah=16` 分块，实测慢于列主序 GEMM + `fused_sigmoid_gate_mul`） |
+| `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持 `0`**） |
+| `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅调试用） |
+
+---
+
+## 4. `vllm serve` 生产部署命令
+
+> **重要**：请始终从 `/tmp` 或非源码根目录启动服务，避免 Python 误导入未编译的源码目录。
+
+### 4.0 投机服务 vs 非投机服务：配置差异与应用场景选型
+
+Hy4-flash-Mix 在 8×TYD 上提供**投机解码服务（DFly）**与**非投机标准服务**两种生产模式，二者在调度方式、异步拷贝等级及并发甜点区上存在本质差异，部署前请按业务负载选型：
+
+| 维度 | 投机服务（DFly，方案 A / 方案 C） | 非投机服务（方案 B） |
+|---|---|---|
+| **典型适用场景** | ① 交互式对话 / Agent / 代码助手（强调低 TPOT）<br>② **中小并发（短上下文 C=1–8；64K 长上下文 C=1–4）**<br>③ 64K 输入 + 95% 共享前缀缓存命中长文本问答 | ① **高并发批处理（C≥16）**、离线批量推理与峰值系统吞吐场景<br>② 极高温度/高随机熵生成（投机接受率偏低时）<br>③ 需极致精简显存（免去 ~1 GiB DFly 草稿权重） |
+| **投机配置** | `--speculative-config '{"method":"dfly","num_speculative_tokens":5,...}'`<br>（P2 后 `N=5` 在 64K C=1–4 全档位均优于 `N=3`，统一推荐 `N=5`） | 不配置 `--speculative-config` |
+| **异步调度开关** | **显式关闭 `--no-async-scheduling`** | **显式开启 `--async-scheduling`** |
+| **`DLC_SYN_COPY_ASYNC`** | **`O2`**（保守推荐；同步调度下 `O3` 亦可用但收益微弱） | **`O3`**（推荐，配合 `--async-scheduling` 让输出 D2H 真正异步不阻塞主线程） |
+| **Chunked Prefill 预算** | 64K 场景推荐 `--max-num-batched-tokens 4096` | 短/中上下文默认即可；长上下文同样建议 `4096` |
+| **并发与图模式** | `--max-num-seqs 4~16` + `FULL_DECODE_ONLY`（含 DFly 全图） | `--max-num-seqs 32+` + `FULL_DECODE_ONLY` |
+
+> **为什么两种模式的 `--async-scheduling` 与 `DLC_SYN_COPY_ASYNC` 配置相反？**
+> - **投机服务（DFly）为何推荐 `--no-async-scheduling`**：开启异步调度会触发 `use_async_spec_decode=True`，在当前 DLC 实现下会带来两项高额代价：① 强制关闭 CPU 侧 `hy4_engram_ngram_hashes_cpu` 预计算，退回设备端重算 4 层 Engram Hash；② 每步在图外插入约 10–15 个 Eager 元数据纠偏与 3 轴 M-RoPE `drift` 修正算子。实测 64K 95% 命中 C=1 下，`async=False` 比 `async=True` 快 **+24%（`15.97s` vs `19.80s`）**。因此当前阶段 DFly 务必使用 `--no-async-scheduling`（该瓶颈已纳入 P2-3d 融合计划）。
+> - **非投机服务为何推荐 `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`**：非投机路径无 `use_async_spec_decode` 纠偏开销，且单步耗时更短（每步产出 1 token，CPU 调度与采样输出回传占比更高）；配合 `DLC_SYN_COPY_ASYNC=O3`（自动为 `to("cpu", non_blocking=True)` 分配 pinned + 512B 对齐缓冲并走 `try_device_layout_async_d2h`），可将本步输出 D2H / CPU 调度与下一步 DLC 图执行真正重叠，显著提升高并发吞吐。
+
+### 4.1 方案 A（交互/中小并发默认推荐）：DFly 投机 + 同步调度 + FULL 图 + VL 多模态
+
+**适用场景**：交互式对话、Agent、低延迟及中小并发（C=1–8）。相比非投机模式，C=1 提速 **+75%**（`46.85 tok/s`，TPOT `20.6 ms`），C=4 提速 **+43%**，C=8 提速 **+34%**；同时完整支持文本、图片/视频、Prefix Cache、贪心与概率采样混合批。
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O2 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+DLC_DFLY_GRAPH=1 \
+DLC_DFLY_STATS=0 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 8192 \
+    --max-num-seqs 16 \
+    --gpu-memory-utilization 0.85 \
+    --enable-prefix-caching \
+    --no-async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
+```
+
+> **参数说明**：
+> - `draft_sample_method="probabilistic"` 会自动兼容两类请求：当批次全为 `temperature=0` 时自动走 **DFly FULL DLC 图回放**；当批次包含 `temperature > 0` 请求时自动走精确概率草稿采样 + 拒绝采样。
+> - 若线上全为贪心解码（`temperature=0`），也可将 `draft_sample_method` 设为 `"greedy"`。
+> - **投机深度调优**：延迟优先的 **C=1 场景推荐 `num_speculative_tokens=5`**；若业务长期处于 **64K C=2–4 并发，建议设为 `3`**（实测 64K C=2/C=4 系统吞吐较 `N=5` 再提升 `+4.9% / +3.1%`）。
+> - DFly 已兼容 `--async-scheduling`（输出逐 token 一致），但因 `use_async_spec_decode` 额外开销（见 4.0 节），当前阶段生产部署请显式保持 `--no-async-scheduling`。
+
+### 4.2 方案 B（高并发 C≥16 / 批处理推荐）：非投机 + 异步调度 + `O3` + FULL 图
+
+**适用场景**：高并发在线流量（C≥16）、离线批量吞吐任务、以及高随机熵采样场景，峰值吞吐可达 **256–287 tok/s**。该模式无投机纠偏开销，推荐开启 `--async-scheduling` 并搭配 `DLC_SYN_COPY_ASYNC=O3` 启用真正异步 D2H。
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O3 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 8192 \
+    --max-num-seqs 32 \
+    --gpu-memory-utilization 0.85 \
+    --enable-prefix-caching \
+    --async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
+```
+
+### 4.3 方案 C（64K 超长上下文 + 95% 共享前缀缓存命中，C=1–4）
+
+针对 **64K 输入 + 512 输出 + 95% 共享前缀缓存命中（C=1–4）** 压力场景，推荐以 **方案 A（DFly + `--no-async-scheduling`）** 为基础，禁用多模态编码器缓存以释放 KV 显存，并将 chunked prefill 预算调大至 `4096`（结合 P1-4 `hy4_swa_prefill_576` 与 P1-1 `hy4_indexpool_select_topk_global` 显著降低 Prefill 耗时）：
+
+```bash
+# 在方案 A 基础上替换/追加以下参数（P2 后统一推荐 N=5；全并发均衡默认用 --no-async-scheduling + O2/O3；若追求极致单流 C=1 低延迟可改为 --async-scheduling + DLC_SYN_COPY_ASYNC=O3）：
+    --max-model-len 66560 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 4 \
+    --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching \
+    --limit-mm-per-prompt '{"image":0,"video":0}'
+```
+
+> 若 64K 场景并发扩展至 C≥16（且不强依赖单路低延迟），可改为在 **方案 B（非投机 + `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`）** 上叠加上述 64K 参数。
+
+### 4.4 服务启动验证与 API 冒烟测试
+
+启动约需 ~2.5 分钟（权重加载 ~110s + DLC 图捕获 ~2–4s），出现 `Application startup complete` 后执行：
+
+```bash
+# 1) 健康检查 & 模型列表
+curl -sf http://127.0.0.1:8000/health && echo "HEALTH OK"
+curl -s http://127.0.0.1:8000/v1/models | python3 -m json.tool
+
+# 2) 文本对话（贪心）
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Hy4-flash-Mix",
+    "messages": [{"role": "user", "content": "用两句话介绍什么是投机解码。"}],
+    "max_tokens": 128,
+    "temperature": 0.0
+  }' | python3 -m json.tool
+
+# 3) 文本对话（概率采样）
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Hy4-flash-Mix",
+    "messages": [{"role": "user", "content": "Write a concise Python quicksort function."}],
+    "max_tokens": 128,
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "seed": 42
+  }' | python3 -m json.tool
+
+# 4) VL 多模态图片 API 验证
+/root/workspace/.venv/bin/python -B - <<'PY'
+import base64, io, json, urllib.request
+import numpy as np
+from PIL import Image
+
+img = Image.fromarray(np.random.default_rng(0).integers(0, 255, (96, 128, 3), dtype=np.uint8))
+buf = io.BytesIO()
+img.save(buf, format="PNG")
+b64 = base64.b64encode(buf.getvalue()).decode()
+
+payload = {
+    "model": "Hy4-flash-Mix",
+    "messages": [{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+            {"type": "text", "text": "Describe this image briefly."},
+        ],
+    }],
+    "max_tokens": 64,
+    "temperature": 0.0,
+}
+req = urllib.request.Request(
+    "http://127.0.0.1:8000/v1/chat/completions",
+    data=json.dumps(payload).encode(),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=120) as r:
+    resp = json.loads(r.read().decode())
+print(resp["choices"][0]["message"])
+PY
+```
+
+---
+
+## 5. 功能 Smoke 回归测试指南
+
+测试脚本位于本机 `/root/workspace/work-tests/hy4-flash/`（执行前请确保 8 卡空闲、无正在运行的 `vllm serve`）。
+
+### 5.1 公共运行环境变量
+
+```bash
+cd /tmp
+export VLLM_USE_DLC_COL_MAJOR_MATMUL=1
+export DLC_SYN_GRAPH_CACHE=1
+export DLC_SYN_COPY_ASYNC=O2
+export DLC_SYN_URING=0
+export DLCCL_ORDERED_BF16_ALLREDUCE=1
+export DLC_DFLY_GRAPH=1
+export DLC_DFLY_STATS=1
+export PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl
+export VLLM_PLUGINS=dlc,dlc_patches
+PY=/root/workspace/.venv/bin/python
+```
+
+### 5.2 逐项 Smoke 测试命令与验收标准
+
+| 测试脚本 | 覆盖范围 | 运行命令 | 已验证验收标准 |
+|---|---|---|---|
+| `smoke_graph.py` | `FULL_DECODE_ONLY` 图捕获、Prefix Cache 命中、Chunked Prefill、Batch=4 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_graph.py` | 图捕获 ~1s / 0.02 GiB；`PREFIX2 cached 256`；`SHORT ~0.24s`、`CHUNKED ~0.66s`、`BATCH4 ~0.51s`；末尾打印 `DONE` |
+| `smoke_dfly.py` | DFly-5 文本短/中/4K 长上下文（`HELLO32` / `P64_32` / `LONG4K`） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly.py` | `LONG4K ~3.3s`；`accept_rate ~0.28`；末尾打印 `DONE` |
+| `smoke_dfly_batch.py` | DFly-5 Batch=4 并发 + Prefix Cache 重复命中 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_batch.py` | `REPEAT cached 512 ~0.46s`；`accept_rate ~0.59`；末尾打印 `DONE` |
+| `smoke_vl.py` | VL 图片、图片 Prefix Cache（同图 512 命中、换图 0 命中）、文本、视频 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_vl.py` | `IMG2 cached 512`、`IMGB cached 0`、`TXT2 cached 512`、`VIDEO_SQ` 正常输出；末尾打印 `DONE` |
+| `smoke_dfly_vl_prob.py` | **综合验收**：DFly-5 + FULL 图 + VL 图片/前缀缓存/对话/视频 + 概率采样（`T=0.7, top_p=0.9`）+ 贪心/随机混合批 + VL 概率采样 | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py` | 自动断言全部通过并打印 `SMOKE_DFLY_VL_PROB_PASSED`；综合 `accept_rate ~0.42`（`mean_accepted ~2.10`）；亦可加 `DFLY_ASYNC=1` 验证 DFly 异步调度 |
+| `smoke_longctx.py` | 长上下文稀疏 DSA（4K / 8K / 16K / 32K） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_longctx.py --lengths 4096,8192,16384 --max-model-len 20480 --max-num-batched-tokens 2048 --max-tokens 4` | 4K `~2.34s` / 8K `~4.57s` / 16K `~9.42s`（稳定 `~1,750 prefill tok/s`）；末尾打印 `DONE` |
+
+### 5.3 跨模型零回归检查（GLM 组件测试）
+
+如修改了共享算子库或 `vllm-cl` 公共代码，建议在单卡空闲时跑一次 GLM 组件回归（耗时 ~1 分钟）：
+
+```bash
+cd /root/workspace/vllm-cl
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/pytest -q tests/test_glm5*.py tests/test_glm53*.py
+```
+
+预期基线：**407 passed, 11 skipped**（3 个既有 MHC BF16 1–2 ULP 逐位比对差异，无新增失败）。
+
+---
+
+## 6. `vllm bench` 性能压测命令大全
+
+> **压测前重要提醒（关于 DFly 投机解码的数据集选择）**：  
+> - `vllm bench serve --dataset-name random` 生成的是完全均匀随机的乱码 token，**任何投机解码模型在纯随机乱码上都无法预测下一个 token**，因此 `random` 数据集测 DFly 时接受率会跌至接近 0%，**不代表真实业务性能**。  
+> - 评估 **DFly-5 真实在线吞吐与加速比**，请务必使用自然语言数据集（`sharegpt` / `custom` JSONL / `speed_bench` / 真实业务对话样本）；  
+> - `random` 数据集仅适合评估 **非投机模式** 或 **长上下文 Prefill TTFT**。
+
+以下所有命令均默认已按第 4 节启动 `vllm serve` 于 `127.0.0.1:8000`（且 `DLC_DFLY_STATS=0`）。
+
+### 6.1 准备自定义自然语言压测集（零外部依赖，推荐测 DFly-5）
+
+先一键生成一个 64 条涵盖中英文问答、代码生成、数学推理的 JSONL 文件 `/tmp/hy4_nl_bench.jsonl`：
+
+```bash
+/root/workspace/.venv/bin/python -B - <<'PY'
+import json
+base = [
+    "Explain how speculative decoding accelerates large language model inference and why it preserves exact output distribution.",
+    "Write a clean Python implementation of quicksort and mergesort with type annotations, docstrings, and time complexity analysis.",
+    "请详细解释大语言模型中的 KV Cache、PagedAttention 以及 Multi-Head Latent Attention (MLA) 的原理与显存收益。",
+    "Solve step by step: A train leaves station A at 60 km/h. Another train leaves station B 300 km away at 90 km/h heading toward A. At the same time a bird flies back and forth at 120 km/h until they meet. How far does the bird fly?",
+    "Design a high-concurrency rate limiter in Go using the token bucket algorithm and explain thread safety.",
+    "对比稀疏注意力（DSA）与滑动窗口注意力（SWA）在 64K 长上下文推理中的计算复杂度与召回权衡。",
+    "Implement an LRU Cache in C++17 with O(1) get and put operations using std::list and std::unordered_map.",
+    "总结 Transformer 模型中 RoPE 旋转位置编码与 M-RoPE 在多模态视频理解中的作用机制。",
+]
+with open("/tmp/hy4_nl_bench.jsonl", "w", encoding="utf-8") as f:
+    for i in range(64):
+        f.write(json.dumps({"prompt": f"[Case #{i}] {base[i % len(base)]}"}, ensure_ascii=False) + "\n")
+print("Generated /tmp/hy4_nl_bench.jsonl (64 prompts)")
+PY
+```
+
+### 6.2 在线服务并发梯度压测（自然语言 — 适用于 DFly-5 与非投机对比）
+
+分别在并发 `1 / 4 / 8 / 16` 下测量 TTFT、TPOT、ITL、E2EL（P50/P90/P99）及系统总吞吐：
+
+```bash
+export PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl
+export VLLM_PLUGINS=dlc,dlc_patches
+mkdir -p /tmp/bench_results
+
+for CONC in 1 4 8 16; do
+    NP=$((CONC * 4))
+    [ "$NP" -lt 8 ] && NP=8
+    /root/workspace/.venv/bin/vllm bench serve \
+        --backend openai-chat \
+        --endpoint /v1/chat/completions \
+        --host 127.0.0.1 \
+        --port 8000 \
+        --model /data/models/Hy4-flash-Mix \
+        --served-model-name Hy4-flash-Mix \
+        --trust-remote-code \
+        --dataset-name custom \
+        --dataset-path /tmp/hy4_nl_bench.jsonl \
+        --custom-output-len 256 \
+        --num-prompts "$NP" \
+        --num-warmups 2 \
+        --max-concurrency "$CONC" \
+        --request-rate inf \
+        --temperature 0.0 \
+        --ignore-eos \
+        --percentile-metrics ttft,tpot,itl,e2el \
+        --metric-percentiles 50,90,99 \
+        --save-result \
+        --result-dir /tmp/bench_results \
+        --result-filename "nl_c${CONC}.json"
+done
+```
+
+> 若本地有 ShareGPT 数据集（如 `ShareGPT_V3_unfiltered_cleaned_split.json`），可将 `--dataset-name custom --dataset-path ... --custom-output-len 256` 替换为：
+> `--dataset-name sharegpt --dataset-path /path/to/ShareGPT.json --sharegpt-output-len 256`。
+
+### 6.3 概率采样在线压测（`temperature=0.7, top_p=0.9`）
+
+```bash
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench serve \
+    --backend openai-chat \
+    --endpoint /v1/chat/completions \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --model /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dataset-name custom \
+    --dataset-path /tmp/hy4_nl_bench.jsonl \
+    --custom-output-len 256 \
+    --num-prompts 16 \
+    --num-warmups 2 \
+    --max-concurrency 4 \
+    --request-rate inf \
+    --temperature 0.7 \
+    --top-p 0.9 \
+    --seed 42 \
+    --ignore-eos \
+    --percentile-metrics ttft,tpot,itl,e2el \
+    --metric-percentiles 50,90,99
+```
+
+### 6.4 定长输入/输出与长上下文 Prefill 压测（`random` 数据集 — 适合测非投机吞吐与长上下文 TTFT）
+
+```bash
+# 短/中上下文并发吞吐（1024 in / 256 out，C=16，推荐在方案 B 非投机异步服务上运行）
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench serve \
+    --backend openai \
+    --endpoint /v1/completions \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --model /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dataset-name random \
+    --random-input-len 1024 \
+    --random-output-len 256 \
+    --random-range-ratio 1.0 \
+    --num-prompts 32 \
+    --num-warmups 2 \
+    --max-concurrency 16 \
+    --request-rate inf \
+    --temperature 0.0 \
+    --ignore-eos \
+    --percentile-metrics ttft,tpot,itl,e2el \
+    --metric-percentiles 50,90,99
+
+# 长上下文 Prefill TTFT（4096 in / 32 out，C=1）
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench serve \
+    --backend openai \
+    --endpoint /v1/completions \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --model /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dataset-name random \
+    --random-input-len 4096 \
+    --random-output-len 32 \
+    --random-range-ratio 1.0 \
+    --num-prompts 5 \
+    --num-warmups 1 \
+    --max-concurrency 1 \
+    --request-rate inf \
+    --temperature 0.0 \
+    --ignore-eos \
+    --percentile-metrics ttft,tpot,e2el
+```
+
+### 6.5 Prefix Cache 命中压测（`prefix_repetition`）
+
+```bash
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench serve \
+    --backend openai \
+    --endpoint /v1/completions \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --model /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dataset-name prefix_repetition \
+    --prefix-repetition-prefix-len 1024 \
+    --prefix-repetition-suffix-len 128 \
+    --prefix-repetition-num-prefixes 2 \
+    --prefix-repetition-output-len 128 \
+    --num-prompts 16 \
+    --max-concurrency 4 \
+    --temperature 0.0 \
+    --ignore-eos \
+    --percentile-metrics ttft,tpot,e2el
+```
+
+### 6.6 VL 多模态在线服务压测（`random-mm`）
+
+```bash
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench serve \
+    --backend openai-chat \
+    --endpoint /v1/chat/completions \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --model /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dataset-name random-mm \
+    --random-input-len 128 \
+    --random-output-len 64 \
+    --random-mm-base-items-per-request 1 \
+    --random-mm-limit-mm-per-prompt '{"image":1,"video":0}' \
+    --random-mm-bucket-config '{(256,256,1):1.0}' \
+    --num-prompts 12 \
+    --num-warmups 2 \
+    --max-concurrency 4 \
+    --temperature 0.0 \
+    --ignore-eos \
+    --percentile-metrics ttft,tpot,e2el
+```
+
+### 6.7 离线批量吞吐压测（`vllm bench throughput`）
+
+不启动 HTTP 服务，直接测量引擎纯离线吞吐：
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O2 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm bench throughput \
+    --model /data/models/Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 4096 \
+    --max-num-seqs 16 \
+    --gpu-memory-utilization 0.85 \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --dataset-name random \
+    --input-len 512 \
+    --output-len 128 \
+    --num-prompts 32
+```
+
+---
+
+## 7. 8×TYD 实测参考性能基线（供部署验收对标）
+
+部署完成后，如实测指标接近以下数值即表示全部融合算子、列主序 GEMM、Synapse 图缓存及 DFly 全图均已正确生效：
+
+| 测试项 | 非投机异步全图（方案 B） | **DFly-5 满血全图（方案 A）** |
+|---|---:|---:|
+| **`vllm serve` Greedy C=1**（128 tok） | 26.79 tok/s（TPOT 36.2 ms, TTFT 179 ms） | **46.85 tok/s**（TPOT **20.6 ms**, TTFT **109 ms**） |
+| **`vllm serve` Greedy C=4**（128 tok） | 80.00 tok/s（20.00/req, TPOT 47.9 ms） | **114.19 tok/s**（28.55/req, TPOT **30.1 ms**） |
+| **`vllm serve` Greedy C=8**（128 tok） | 129.10 tok/s（16.14/req, TPOT 59.2 ms） | **172.62 tok/s**（21.58/req, TPOT **37.4 ms**） |
+| **`vllm serve` Greedy C=16**（128 tok） | **256.61 tok/s**（16.04/req, TPOT 57.8 ms） | 226.38 tok/s（14.15/req, TPOT 60.1 ms） |
+| **`vllm serve` 概率采样 C=1 / C=4**（`T=0.7, top_p=0.9`） | 26.01 / 77.48 tok/s | **30.96 / 82.90 tok/s** |
+| **`vllm serve` 3K 长提示 TTFT**（3,233 tok） | — | **1.55 s**（2,089 prefill tok/s） |
+| **`vllm serve` VL 图片 API** | TTFT 343.0 ms, TPOT 39.8 ms | TTFT **340.5 ms**, TPOT **34.2 ms** |
+| **离线 Decode B=1 / B=8 / B=16** | 30.38 / **177.80** / **287.29** tok/s | **47.79**（最高 60.05）/ 168.22 / 228.79 tok/s |
+| **离线长上下文 Prefill（4K / 8K / 16K / 32K，P2 后）** | **1.84 s / 3.57 s / 7.32 s / 15.44 s**（最高 **2,295 tok/s**，较 M10 +31%） | 4K DFly **2.78 s** |
+| **DFly 真实接受率（自然语言 / VL+概率）** | — | **35.41%**（64K `mean=1.77`）/ **42.61%**（VL+概率 `mean=2.13`） |
+
+### 7.2 64K 输入 + 95% 共享前缀命中 + 512 输出（M10 → P0+P1 → P2 8×TYD 实测验收基线）
+
+所有请求共享同一份 ~62,208 tokens 前缀 KV（独立后缀 ~3,306 tokens），`chunk=4096`，零 Profiler 开销（`BENCH_PROF=0`）：
+
+| 压测项 | M10 基线（`N=5`） | P0+P1（`N=5` 同步） | P0+P1（`N=3` 同步） | **P2 同步 `O2/O3`（`N=5`）** | **P2 融合异步 `O3`（`N=5`）** | 相对 M10 / P0+P1 累计提升 |
+|---|---:|---:|---:|---:|---:|---:|
+| **COLD 64K Prefill**（65,515 in + 16 out） | `44.46 s` | `34.41 s` | `34.38 s` | **`31.66 s`** | `33.37 s` | **-12.80 s（-28.8% vs M10 / -8.0% vs P0+P1）** |
+| **WARM C=1**（95% 命中 + 512 out） | `17.48 s`（`29.29 tok/s`） | `12.88 s`（`39.74 tok/s`） | `13.77 s`（`37.18 tok/s`） | `11.76 s`（`43.53 tok/s`） | **`11.52 s`（`44.45 tok/s`）** | **+51.8% vs M10 / +11.9% vs P0+P1** |
+| **WARM C=2**（95% 命中 + 1024 out） | `19.84 s`（`51.61 tok/s`） | `15.76 s`（`64.99 tok/s`） | `15.02 s`（`68.16 tok/s`） | **`13.11 s`（`78.08 tok/s`）** | `14.83 s`（`69.07 tok/s`） | **+51.3% vs M10 / +20.1% vs P0+P1 N=5** |
+| **WARM C=4**（95% 命中 + 2048 out） | `31.68 s`（`64.65 tok/s`） | `25.46 s`（`80.44 tok/s`） | `24.69 s`（`82.94 tok/s`） | **`23.14 s`（`88.49 tok/s`）** | `23.43 s`（`87.42 tok/s`） | **+36.9% vs M10 / +10.0% vs P0+P1 N=5** |
+
+> **选型说明（P2 实测结论）**：
+> - **通用推荐**：**同步调度（`--no-async-scheduling`）+ `N=5` + `O2`/`O3`**，在 Cold 64K（`31.66s`）、C=2（`78.08 tok/s`，单流 `39.04 tok/s`）与 C=4（`88.49 tok/s`）均取得最优，且 P2 后 `N=5` 已在全并发档位反超 `N=3`（P2 `N=3` 实测 C=2 `14.88s` / C=4 `23.33s`）。
+> - **单流极致低延迟**：**融合异步调度（`--async-scheduling`）+ `DLC_SYN_COPY_ASYNC=O3` + `DLC_HY4_FUSED_ASYNC_SPEC=1` + `N=5`**，Warm C=1 端到端低至 **`11.52 s`（`44.45 tok/s`）**，且已在 VL 多模态 + 概率采样 + FULL 图（`smoke_dfly_vl_prob.py`）下 100% 验证通过。
+
+---
+
+## 8. 常见问题排查与回退方案
+
+### 8.1 常见部署问题速查
+
+1. **启动报 `Free memory on device dlc:X is less than desired GPU memory utilization`**
+   - 原因：上次服务异常退出有残留 `VLLM::Worker` 进程占用 HBM。
+   - 解决：检查并清理残留进程，确认 8 卡显存归零后再启动：
+     ```bash
+     ps -ef | grep -E "VLLM::|EngineCore|vllm serve|openai\.api_server" | grep -v grep
+     # 确认 PID 后 kill -9，再用 2.4 节脚本确认 8 卡均 free ~63.87 GiB
+     ```
+2. **吞吐远低于基线（如 B=1 仅 ~6–15 tok/s）**
+   - 检查是否漏设 `VLLM_USE_DLC_COL_MAJOR_MATMUL=1` 和 `DLC_SYN_GRAPH_CACHE=1`；
+   - 检查启动日志是否出现 `Graph capturing finished in ...` 以及 `Captured ... FULL DLC graphs for DFly draft`；
+   - 检查是否未关闭 `DLC_DFLY_STATS=1`（开启统计会每步触发 D2H 同步）；
+   - 检查压测 DFly 时是否误用了 `--dataset-name random`（请改用自然语言数据集）。
+3. **导入报 `No module named 'vllm_cl.vllm_cl_C'` 或缺少 `torch.ops._C_dlc.hy4_*`**
+   - 原因：未在当前 `vllm-cl` 目录编译 C++ 扩展，或运行目录正好在 `/root/workspace/vllm` 导致 Python 优先导入了未编译源码目录。
+   - 解决：按 2.3 节执行 `setup.py build_ext --inplace`（或重打 wheel），并始终先 `cd /tmp` 再启动服务。
+4. **验证 DFly 实际接受率**
+   - 临时加 `DLC_DFLY_STATS=1` 跑一小批真实对话请求后优雅退出服务（`kill -TERM`），日志末尾会打印类似：
+     `[DLC-DFLY] steps=... reqs=... drafted=... accepted=... accept_rate=0.3386 mean_accepted=1.69 pos_accept=[0.6818, 0.447, 0.2866, 0.1509, 0.1269]`。
+
+### 8.2 运行时单点回退（无需重编代码）
+
+- 关闭全图回退 eager：将 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` 替换为 `--enforce-eager`
+- 单独关闭 DFly 图回放：`DLC_DFLY_GRAPH=0`
+- 单独关闭某个 Hy4 融合算子：`DLC_HY4_FUSED_IHC=0` / `DLC_HY4_FUSED_INDEXER=0` / `DLC_HY4_FUSED_WINDOW=0` / `DLC_HY4_FUSED_ENGRAM=0` / `DLC_HY4_DLC_ENGRAM_HASH=0` / `DLC_HY4_FAST_LM_HEAD=0`
+- 单独关闭 P0/P1 新增优化：`DLC_HY4_SWA_GLOBAL_CACHE=0` / `DLC_HY4_FAST_ROUTER=0` / `DLC_HY4_FUSED_DFLY_EH=0` / `DLC_HY4_GLOBAL_INDEXPOOL=0` / `DLC_HY4_FUSED_IHC_BOUNDARY=0` / `DLC_HY4_FUSED_DFLY_PREP=0` / `DLC_HY4_FLASH_SWA_PREFILL=0`
+- 单独关闭 P2 新增优化：`DLC_HY4_FAST_SPEC_PREP=0` / `DLC_HY4_DFLY_GRAPH_PREP=0` / `DLC_HY4_DFLY_SHARED_KV=0` / `DLC_HY4_DSA_MULTI_QUERY=0` / `DLC_HY4_INDEXPOOL_V2=0` / `DLC_HY4_MOE_PREFILL_PERMUTE=0` / `DLC_HY4_FUSED_ASYNC_SPEC=0`
+- 关闭 DFly 投机解码：去掉 `--speculative-config`
+- 算子库紧急回退：
+  ```bash
+  cp -f /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so.bak.<日期> \
+        /usr/local/chipltech/synapse/lib/libcustom_dlc_perf_lib.so
+  ```
