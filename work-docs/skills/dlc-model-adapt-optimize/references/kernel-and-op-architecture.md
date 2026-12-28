@@ -45,13 +45,30 @@ Chipltech TYD 关键硬件参数（设计核前必须先算账）：
 ### 法则 3：避开设备端标量循环，善用 SMEM 查表/位图与线性代数等价化简
 - **反例 1（标量位循环灾难）**：`hy4_engram_ngram_hashes_dlc` 在设备端使用 32 轮逐位标量移位取模 `mod_u64_u32`。在 `T=4092 × 4 层 × 16 头` 时触发 **840 万次标量循环**，单次 64K Cold Prefill 暴增 `+1.6~1.7 s`！同类整数哈希/查表运算应优先用 x86 C++ 异步预计算，或在设备端改用 Barrett/乘移位向量化实现。
 - **正例 1（代数化简降维，P2-2 `hy4_indexpool_select_topk_v2`）**：压缩索引打分中 16 个头的线性加权可在 GEMM 前先沿 head 维线性折叠，直接把 GEMM 计算量砍掉 **16×**。
-- **正例 2（去排序思路，P3-3 / P3-4）**：当只需从 `<= 16K–64K` 候选池中做并集去重或选 Top-K 时，VPU 双调排序的 $O(N \log^2 N)$ 往往成为新瓶颈；在 SMEM 容量内（1 MB/XYS）改用 **2 KB 位图（bitmap）+ 64 KB 桶数组** 或 **两级直方图阈值剪枝**，可把复杂度降至 $O(N)$。
+- **正例 2（P3 实测修正 —— 必须坚持“VPU 压榨而非标量替代”）**：TYD 为 **1-wide 标量核 + 1024-wide VPU**，任何试图用 SMEM 内 $O(N)$ 标量循环（如 16K 标量块位图去重、每 token 标量 7-Pivot 阈值剪枝）替代 VPU 批处理排序/筛选的做法，实测均会倒退 **2×–6×**！正确解法是把去重与筛选留在 VPU 中完成——例如 P3-3 `hy4_dsa_bitmap_union_576` 采用 **1024-wide VPU 7 轮 Segmented-OR + 32-bit Run-End 位图压缩**，仅让标量稀疏遍历 run-ends，一举实现 4K–64K 全程 **1.82×–2.63×**（较 P2 标量去重 **2.30×–3.30×**）提速。
 
 ### 法则 4：警惕“伪融合”负收益（`dlc_gated_mla_epilogue` 复盘）
 并非所有相邻算子融合都能提速！P1 阶段曾尝试将 Gated MLA 尾部的门控乘法与后续处理融合为 `dlc_gated_mla_epilogue`，实测端到端反而变慢，最终回退。典型负收益根因包括：
 1. **破坏了已有高度优化的列主序 GEMM / 汇编微内核路径**：把简单逐元素 op 强塞进自定义 C++ 核，若未手工做到双缓冲 DMA + XYS0/XYS1 均衡切分 + 512B 向量满宽，其带宽利用率反而低于原库内置高度调优的逐元素核；
 2. **打破 Synapse 图缓存 / 内存布局连续性**：引入额外转置、非 512B 对齐的 stride 或额外的临时张量重排；
 3. **Host/Launch 收益过小但核内算力损失更大**：当单步已被 `FULL_DECODE_ONLY` 图捕获时，图内消除 1–2 个极轻量小核省下的 launch 开销接近 0，此时唯一决定成败的是**设备端真实访存字节数与 DMA/VPU 流水效率**。
+4. **P3 新增典型伪融合案例**：
+   - **Router+Down 合并列主序 GEMM**：合并输出 `[T, 2048]` 沿末维 `split` 需额外 2 次 `.contiguous()` 拷贝，小 `T` 下净核数从 2 增至 3，反而变慢（除非在单核 epilogue 直接分路写出，如 `hy4_mla_qkv_split_norm`）；
+   - **2D 残差 `dlc_addmm_col_major_`**：PyTorch 中 2D 残差走 `_FULL_BIAS` 变体，强行缩窄分块（`aw=256, bw<=1024`）并打断 MXU 流水，反而不如「新版 `custom_mm_ah_*_rhsT_bf16_col_major` + 轻量 `out.add_`」（`T=24` `0.76×`、`T=4092` `0.92×`）。
 
 ### 法则 5：小算子单核合并最适合“图外热路径”
 与图内相反，**位于 DLCGraph 之外的 Host/Device 交互小核**（如异步投机每步的十余次 slot/position/M-RoPE/draft_token 纠偏小核）每次都要付完整的 Host 调度 + 队列下发 + 同步延迟。将它们合并成单核（如 P2-3d `hy4_async_spec_prepare`）往往能立刻省下数毫秒/步，收益极高且风险可控。
+
+
+### 法则 6：TYD 底层 ISA 与模拟器门禁红线（P3 实战总结）
+1. **标量 32 位加减法有符号饱和**：TYD 标量 `add.s32`/`sub.s32` 在溢出/下溢时会饱和（`0x80000000 - 1 == 0x80000000`），因此经典 `w &= (w - 1u)` 与裸 `__builtin_ctz(w)` 在 bit 31 为 1 时会**死循环挂卡**！必须改用无减法位扫描：
+   ```c
+   unsigned int w31 = w & 0x7fffffffu;
+   int bit = w31 ? __builtin_ctz(w31) : 31;
+   w &= ~(1u << bit);
+   ```
+   同理，构造 `cur_bq` 位全 1 掩码应写 `(cur_bq == 32) ? -1 : (int)(0xffffffffu >> (32 - cur_bq))`，避免 `(1 << 31) - 1` 饱和异常。
+2. **VPU 写 VMEM 后接 VMEM→SMEM/HBM DMA 必插硬件栅栏**：先执行 `vstore_wait(v_f32_ld_tnsr_st_msk(0, vmem_buf, 1, 1))` 再插入 `asm volatile("{ S0@(pr0) Nah = fence; MISC@(pr0) Nah = cfence; }" ::: "memory");`——注意 `DLCsim` 可能掩盖缺失 fence，真卡必炸数据一致性。
+3. **偶步长 VMEM 写（如 stride=2/4/6）存在 8-bank 冲突**：当 `cur > 4` 时不得用 `v_f32_st_tnsr_st_msk`，须改用 `store8_128_stride_with_stmask`（奇步长如 `1/7/9` 原生无冲突）。
+4. **禁止在 DLC 核内使用 `[&]` 捕获 C++ lambda**（触发 LLVM stack store pseudo 断言崩溃）。
+5. **新核上真卡前必须先过 `DLC_SYN_USE_SIM=1 DLC_SYN_BLOCKING=1` 零告警验证**（覆盖奇数 `T`、满 32-bit 掩码、跨 128-lane 边界等极端用例），杜绝挂卡风险。

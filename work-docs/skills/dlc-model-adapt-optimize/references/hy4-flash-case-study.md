@@ -15,6 +15,8 @@
 | **P2（Sync `O2/O3`）** | `31.66 s` (`-28.8%`) | `11.76 s` (`43.53 tok/s`, `+48.6%`) | `13.11 s` (`78.08 tok/s`, `+51.3%`) | `23.14 s` (`88.49 tok/s`, `+36.9%`) | P2 4 新核（`hy4_dsa_shared_kv_q6_576`、`hy4_dsa_prefill_group_union_576` `Bq=32 & >=20K`、`hy4_indexpool_select_topk_v2`、`hy4_async_spec_prepare`）+ DFly 全图 + MoE workspace 复用；`N=5` 全档反超 `N=3` |
 | **P2（Fused Async `O3`）** | `33.37 s` | `11.52 s` (`44.45 tok/s`, `+51.8%`) | `14.83 s` (`69.07 tok/s`) | `23.43 s` (`87.42 tok/s`) | 裸异步从慢 11%–19% 逆转为 C=1 最快，同时暴露 Engram 标量核 / 单缓冲 / 管线滞后 4 大异步残余瓶颈 |
 | **P2 + 上游 `main` Rebase + `pytorch f9a6e4dad8`（Sync `O2`）** | **`31.33 s`** (**`-29.5%`**) | **`11.33 s` (`45.17 tok/s`, `+54.2%`)** | **`12.88 s` (`79.48 tok/s`, `+54.0%`)** | **`23.05 s` (`88.84 tok/s`, `+37.4%`)** | 同步上游 `#9055` W4A16 MoE、`#6208` TYD BF16 MatMul、`#8986` RoPE、`#268` MLA `BMTRANS`，全档刷新纪录 |
+| **P3（3A+3B+3C，Sync `O2`）** | **`27.40 s`** (**`-38.4%`**) | **`11.09 s` (`46.18 tok/s`, `+57.7%`)** | `14.00 s` (`73.12 tok/s`) | **`20.59 s` (`99.45 tok/s`, `+53.8%`)** | P3 5 新核（Sandwich iHC、Engram v2、VPU-Dedup DSA `t_q≥32`、MLA QKV+Norm、4 路交错 SigMul）+ `pos_i32` 单次缓存；32K Prefill `-18.8%`（峰值 `2,655 tok/s`） |
+| **P3（3A+3B+3C，Fused Async `O3`）** | **`27.37 s`** (**`-38.4%`**) | `11.13 s` (`45.98 tok/s`, `+57.0%`) | **`12.92 s` (`79.28 tok/s`, `+53.6%`)** | **`21.21 s` (`96.55 tok/s`, `+49.3%`)** | 异步纯 Prefill CPU Engram + 合并异步 D2H 流，异步 COLD 反超同步、C=2 较 P2 异步 `+14.8%` |
 
 ---
 
@@ -39,9 +41,11 @@
 - 及时将 `hy4-flash-release` rebase 至 `origin/main` 不仅消除了分支漂移，还免费吃到上游通用核红利（C=1 从 `43.53` 跃升至 `45.17 tok/s`，C=2 逼近 `80 tok/s`）；
 - 同时验证了 **`DLC_Custom_Kernel` + `vllm-cl` + `pytorch` 三仓强 ABI 耦合** 的升级铁律。
 
-### P3（面向下一阶段的演进靶点）
-P2 之后剩余瓶颈已高度清晰，后续新模型若遇到同类架构（长上下文稀疏注意力 / MoE / 多层 Sandwich Norm / 异步投机），可直接对照以下高 ROI 路线：
-1. **异步流水完整闭环**：补齐异步 Engram/查表路径 + 输入缓冲 Ping-Pong 双缓冲 + 合并 D2H 流；
-2. **SMEM 去排序**：用 64 KB 桶数组 + 2 KB 位图替代 DSA Prefill 双调排序，用两级直方图替代 IndexPool 全排序；
-3. **通信计算融合**：将 `AllReduce + Sandwich RMSNorm (+ iHC/mHC Boundary)` 融合减少 84 次全卡 HBM 读写；
-4. **KV/Indexer FP8 量化**：在严格精度门禁下把 64K 带宽瓶颈再压低 ~40%–50%。
+### P3（Phase 3A–3C 已落地 & Phase 3D / P4 下一阶段演进靶点）
+- **P3A–3C 已完成**：单卡纯计算/访存融合与异步补齐已基本榨干（64K COLD `27.37 s`、32K Prefill `12.53 s / 2,655 tok/s`、Warm C=4 `99.45 tok/s`、异步与同步全面拉齐）。
+- **核心架构反思**：在 FULL DLCGraph 模式下，小算子融合对单流 Decode `C=1` 的边际收益有限（Host 发射已被图吸收），且标量循环无法打赢 1024-wide VPU；真正卡住 Decode `C=1`（`~36–40 ms/step`）的剩余三大硬墙是 **权重 HBM 带宽 + 84× TP AllReduce + EP 通信（~55–60%）**、**DFly 草稿与采样（~20–25%）**、**12 层 IndexPool + DSA Verify（~15–20%）**。
+- **下一阶段（Phase 3D / P4）Decode `C=1` 突破路线（目标 `46–48 → 55–65 tok/s`）**：
+  1. **P3-8（免排序 Verify 专核）**：`hy4_dsa_verify_q6_576` 针对 `T=6/12/24` 98% 重叠索引直通跳过 Bitonic Sort；
+  2. **P3-7B（通信计算融合）**：协同 `dlcl`/`torch-cl` 融合 84× `AllReduce + Sandwich RMSNorm`；
+  3. **P3-6（FP8 全栈量化乘数）**：`fp8_ds_mla` KV Cache + IndexPool FP8 量化，带宽砍半 + 单卡 64K 容量 `+76%`；
+  4. **P3-10B（动态投机截断）**：利用 `confidence_head` 降低低置信度草稿步的无效验证开销。
