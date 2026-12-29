@@ -33,7 +33,7 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `8b08e454`（已 rebase 至 `main` `c3964dbd` + P4 + FP8 Pillar A/B/C） | DLC 平台适配、35 个自研算子 C++ 注册（25 个 P0–P4 + 10 个 FP8 算子，`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化 + FP8 专题三支柱（`DLC_HY4_FP8_ENGRAM` / `DLC_HY4_FP8_KV` / `DLC_HY4_FP8_INDEXPOOL`，默认关闭 `0`，`3.12×` 总 KV 容量 / 8 路 64K 并发 `174 tok/s`），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `e184ebe9`（已 rebase 至 `main` `c3964dbd` + P4 + FP8 Pillar A/B/C） | DLC 平台适配、35 个自研算子 C++ 注册（25 个 P0–P4 + 10 个 FP8 算子，`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化 + FP8 专题三支柱（`DLC_HY4_FP8_ENGRAM` / `DLC_HY4_FP8_KV` / `DLC_HY4_FP8_INDEXPOOL`，默认关闭 `0`，`3.12×` 总 KV 容量 / 8 路 64K 并发 `174 tok/s`），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
 | **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `e3d200705`（已 rebase 至 `main` `c708d2477` + P4 + FP8 13 核） | 累计新增 67 个 Hy4 专属设备端算子（含 P0–P4 54 核 + FP8 专题 13 核：Engram FP8 量化打包与融合查找 2 核、Hybrid FP8 MLA KV 写入/SWA/DSA 5 核、Packed FP8 IndexPool 2 核、W8A16-FP8 GEMM 4 核），并合入上游 `#9086` / `#9055` / `#6208` / `#8986` / `#8799` |
 | **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
@@ -226,55 +226,14 @@ print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelR
 | `VLLM_PLUGINS` | `dlc,dlc_patches` | 显式启用 DLC 平台与模型补丁插件 |
 | `DLC_TPU_VERSION` | `2` | 指定 TYD 芯片版本（容器默认已设为 2） |
 
-### 3.2 Hy4 融合算子与 DFly 功能/诊断开关
+### 3.2 按需诊断开关（默认均为 `0`，生产环境无需配置）
 
-以下优化开关**默认均为开启（`1`）**，仅在排查定位问题时设为 `0` 单独回退：
+> **说明**：P0–P4 全部 Hy4 融合算子、DFly FULL DLC 图捕获及调度加速均已固化为**内置默认启用**（由系统根据算子库与 `--compilation-config` 自动生效），不再需要额外环境变量配置。以下仅保留 2 个按需调试开关：
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `DLC_HY4_FUSED_IHC` | `1` | iHC pre+RMSNorm / post / head 融合算子 |
-| `DLC_HY4_FUSED_INDEXER` | `1` | DSA 压缩索引融合更新与 top-k 筛选 |
-| `DLC_HY4_FUSED_WINDOW` | `1` | SWA-512 滑窗索引设备端融合生成 |
-| `DLC_HY4_FUSED_ENGRAM` | `1` | Engram 门控更新融合算子 |
-| `DLC_HY4_DLC_ENGRAM_HASH` | `1` | 设备端 Engram n-gram 哈希（图捕获与异步调度必需） |
-| `DLC_HY4_FAST_LM_HEAD` | `1` | FP32 列主序 `lm_head` 懒缓存加速（8.2×） |
-| `DLC_DFLY_GRAPH` | `1` | DFly 5 层草稿模型 FULL DLC 图捕获与回放 |
-| `DLC_DFLY_LOCAL_ARGMAX` | `1` | DFly 贪心采样使用局部 argmax 归约（降低词表通信） |
-| `DLC_HY4_SWA_GLOBAL_CACHE` | `1` | **[P0]** 30 层 SWA 全局物理索引跨层复用（仅首层转换 1 次） |
-| `DLC_HY4_FAST_ROUTER` | `1` | **[P0]** 41 层 MoE `router_gate` BF16 列主序权重缓存 |
-| `DLC_HY4_FUSED_DFLY_EH` | `1` | **[P0]** DFly Fusion / HiddenCorrection 接入 `dlc_fused_eh_norm_bf16` |
-| `DLC_HY4_GLOBAL_INDEXPOOL` | `1` | **[P1]** `hy4_indexpool_select_topk_global`：VPU 查表直出全局物理槽位并双写快照 |
-| `DLC_HY4_FUSED_IHC_BOUNDARY` | `1` | **[P1]** `ihc_boundary_3072`：79 处非 Engram 边界 `post+pre+RMSNorm` 三合一融合 |
-| `DLC_HY4_FUSED_DFLY_PREP` | `1` | **[P1]** `hy4_dfly_prepare`：单核合并 DFly 20+ 个准备算子与 5 层 `topk` 组装 |
-| `DLC_HY4_FLASH_SWA_PREFILL` | `1` | **[P1]** `hy4_swa_prefill_576`：30 层 SWA Prefill（含混合批）专用 Flash 核（5.37× 加速） |
-| `DLC_HY4_FAST_SPEC_PREP` | `1` | **[P2]** `_prepare_inputs` / `_calc_spec_decode_metadata` H2D 去重与索引缓存 |
-| `DLC_HY4_DFLY_GRAPH_PREP` | `1` | **[P2]** 将 `hy4_dfly_prepare` 与 5 层 DFly 主体合并捕获进单一 FULL DLC 图（独立非默认流） |
-| `DLC_HY4_DFLY_SHARED_KV` | `1` | **[P2]** `hy4_dsa_shared_kv_q6_576`：DFly 5 层 `W=6` 共享 KV 一次加载（1.86× 提速） |
-| `DLC_HY4_DSA_MULTI_QUERY` | `1` | **[P2]** `hy4_dsa_prefill_group_union_576`：VPU 排序 + 3MB 页流式多查询合并 DSA 核（融合 FP32 sink，64K 2.37× / Verify T=24 1.62×） |
-| `DLC_HY4_DSA_BQ` | `32` | **[P2]** `hy4_dsa_prefill_group_union_576` Prefill 查询分组大小（`32` 满载 128×128 MXU） |
-| `DLC_HY4_DSA_MIN_SEQLEN` | `20480` | **[P2]** Prefill 启用多查询合并 DSA 核的最小上下文长度门限（短上下文 4K–16K 自动走原核，Decode Verify 不受此门限限制） |
-| `DLC_HY4_INDEXPOOL_V2` | `1` | **[P2]** `hy4_indexpool_select_topk_v2`：线性头权预合并（GEMM 计算量降 16×，64K 1.48× 提速） |
-| `DLC_HY4_MOE_PREFILL_PERMUTE` | `1` | **[P2]** W4A16 MoE 长 Prefill（`T≥2048`）复用 `moe_permute_workspace`（T=3328 1.21×，比特一致） |
-| `DLC_HY4_FUSED_ASYNC_SPEC` | `1` | **[P2]** `hy4_async_spec_prepare`：异步投机 35+ 图外纠偏/漂移/scatter 算子融合单核（单卡 7.6×，解锁 DFly + `--async-scheduling` + `O3`） |
-| `DLC_HY4_FUSED_SANDWICH_IHC` | `1` | **[P3]** `ihc_sandwich_boundary_3072`：将 79/84 处层间 Sandwich RMSNorm 就地并入 iHC 边界 VMEM（零 HBM 往返） |
-| `DLC_HY4_ENGRAM_HASH_V2` | `1` | **[P3]** `hy4_engram_ngram_hashes_v2`：有符号安全 Barrett + 批量 DMA + 8 行 SMEM→HBM 写回（100% 比特一致） |
-| `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM` | `1` | **[P3]** 异步调度下对纯 Prefill 步启用 CPU Engram Hash 预计算（补平异步 COLD 64K 缺口） |
-| `DLC_HY4_MERGE_ASYNC_D2H` | `1` | **[P3]** 异步调度下合并采样/投机输出 D2H 流与 pinned `O3` 回传 |
-| `DLC_HY4_DSA_BITMAP_UNION` | `1` | **[P3]** `hy4_dsa_bitmap_union_576`：1024-wide VPU 7 轮 Segmented-OR + Run-End 位图去重 DSA 核（`t_q≥32` Prefill 4K–64K 全面 1.82×–2.63× 加速；仅限 Hy4 pool-4 模型，不触发 GLM5） |
-| `DLC_HY4_DSA_BITMAP_MIN_SEQLEN` | `0` | **[P3]** `hy4_dsa_bitmap_union_576` Prefill 启用的最小上下文长度门限（默认 `0` 覆盖 4K–64K 全程） |
-| `DLC_HY4_FUSED_MLA_QKV_NORM` | `1` | **[P3]** `hy4_mla_qkv_split_norm`：47 层融合 `qkv.split + q/kv 双 RMSNorm + contiguous k_pe`（支持 `q=1024/1536`，2.93×–6.40×） |
-| `DLC_HY4_FUSED_SIGMOID_GATE_MUL` | `1` | **[P3]** `hy4_sigmoid_gate_mul_inplace`：47 层 4 路交错 V0/V1 快速 Sigmoid 就地门控乘（零中间张量分配，64K C=1 净提速 +10.8%） |
-| `DLC_HY4_CACHE_POS_I32` | `1` | **[P3]** `HYV4FlashModel` / `HYV4DFlyModel` 单步 `pos_i32` 单次转换缓存（47+12 层 59 次 cast 压至 2 次，FULL 图安全） |
-| `DLC_HY4_DSA_VERIFY_SPLITKV` | `1` | **[P4]** `hy4_dsa_verify_splitkv_576`：64K DSA Verify 双 XYS Split-KV + CMEM 合并（`4≤t_q≤12` 1.14×–1.50×，`12<t_q<32` 自动切 `bitmap_union bq=12`） |
-| `DLC_HY4_FLASH_SWA_DECODE` | `1` | **[P4]** 统一 30 层 SWA Decode/Verify 走升级版 `hy4_swa_prefill_576`（含图捕获与零长保护）并跳过 SWA 层无效 `indexer`（1.43×–1.70×） |
-| `DLC_HY4_MLA_Q_ABSORB_CAT` | `1` | **[P4]** `hy4_mla_q_absorb_cat_576`：47 层融合 `q.split + bmm(q_nope, W_UK_T) + cat(ql_nope, q_pe)`（`T≤256` 1.57×–2.45×） |
-| `DLC_HY4_SYNC_SPEC_PREPARE` | `1` | **[P4]** `hy4_sync_spec_prepare`：同步 `O2` 下 5 次小张量 H2D 合并为 1 次打包 H2D + 单核解包（`-2.3 to -2.8 ms/step`） |
-| `DLC_HY4_GREEDY_LOCAL_ARGMAX` | `1` | **[P4]** Target Greedy 局部 Argmax（用 48B 跨卡同步替代全词表 FP32 Logits AllGather，精确 FP32 逐字一致） |
-| `DLC_HY4_DFLY_BF16_LM_HEAD` | `1` | **[P4]** DFly 5 层草稿 `lm_head` 使用 BF16 列主序缓存权重（Target 保持 FP32，1.87×） |
-| `DLC_HY4_AR_IHC_FUSE` | `1` | **[P4]** `hy4_allreduce_ihc_sandwich_3072`：79 处 TP 边界融合 2-hop CMEM AllReduce + Sandwich RMSNorm + 向量 FMA iHC（`1≤T≤32`, 1.23×–1.60×，跨 8 卡 0 比特差） |
-| `DLC_HY4_FUSED_GATED_MLA` | `0` | 默认关闭（该核采用行主序+固定 `ah=16` 分块，实测慢于列主序 GEMM + `fused_sigmoid_gate_mul`） |
-| `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持 `0`**） |
-| `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅调试用） |
+| `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持默认 `0`**） |
+| `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅性能剖析调试用） |
 
 ### 3.3 FP8 显存压缩与高并发扩展开关（默认关闭 `0`，按需组合启用）
 
@@ -333,8 +292,6 @@ DLC_SYN_GRAPH_CACHE=1 \
 DLC_SYN_COPY_ASYNC=O2 \
 DLC_SYN_URING=0 \
 DLCCL_ORDERED_BF16_ALLREDUCE=1 \
-DLC_DFLY_GRAPH=1 \
-DLC_DFLY_STATS=0 \
 PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
 VLLM_PLUGINS=dlc,dlc_patches \
 /root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
@@ -406,8 +363,6 @@ DLC_SYN_GRAPH_CACHE=1 \
 DLC_SYN_COPY_ASYNC=O2 \
 DLC_SYN_URING=0 \
 DLCCL_ORDERED_BF16_ALLREDUCE=1 \
-DLC_DFLY_GRAPH=1 \
-DLC_DFLY_STATS=0 \
 PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
 VLLM_PLUGINS=dlc,dlc_patches \
 /root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
@@ -443,8 +398,6 @@ DLC_SYN_GRAPH_CACHE=1 \
 DLC_SYN_COPY_ASYNC=O2 \
 DLC_SYN_URING=0 \
 DLCCL_ORDERED_BF16_ALLREDUCE=1 \
-DLC_DFLY_GRAPH=1 \
-DLC_DFLY_STATS=0 \
 DLC_HY4_FP8_ENGRAM=1 \
 DLC_HY4_FP8_INDEXPOOL=1 \
 PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
@@ -486,8 +439,6 @@ DLC_SYN_GRAPH_CACHE=1 \
 DLC_SYN_COPY_ASYNC=O2 \
 DLC_SYN_URING=0 \
 DLCCL_ORDERED_BF16_ALLREDUCE=1 \
-DLC_DFLY_GRAPH=1 \
-DLC_DFLY_STATS=0 \
 DLC_HY4_FP8_ENGRAM=1 \
 DLC_HY4_FP8_KV=1 \
 DLC_HY4_FP8_INDEXPOOL=1 \
@@ -641,7 +592,6 @@ export DLC_SYN_GRAPH_CACHE=1
 export DLC_SYN_COPY_ASYNC=O2
 export DLC_SYN_URING=0
 export DLCCL_ORDERED_BF16_ALLREDUCE=1
-export DLC_DFLY_GRAPH=1
 export DLC_DFLY_STATS=1
 export PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl
 export VLLM_PLUGINS=dlc,dlc_patches
@@ -1038,16 +988,10 @@ done
    - TYD v2 无原生硬件 FP8 指令，**C=1–2 低并发下 `DLC_HY4_FP8_KV=1` 略慢于 BF16（约 10%）属硬件预期**；若仅跑低并发请按 4.0 节改用 **方案 C1（纯 BF16）** 或 **方案 C2（仅开 `ENGRAM`/`INDEXPOOL`）**，高并发/大上下文（C=4–8+）再开 **方案 D（`1/1/1`）** 释放 3.12× 容量与 174 tok/s 峰值吞吐；
    - 若实测慢于第 7.3 节基线 20% 以上，请重点检查是否漏设 `VLLM_USE_DLC_COL_MAJOR_MATMUL=1`、`DLC_SYN_GRAPH_CACHE=1`、`DLC_SYN_URING=0` 或未关闭 `DLC_DFLY_STATS=0`。
 
-### 8.2 运行时单点回退（无需重编代码）
+### 8.2 运行时回退方案（无需重编代码）
 
-- 关闭全图回退 eager：将 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` 替换为 `--enforce-eager`
-- 单独关闭 DFly 图回放：`DLC_DFLY_GRAPH=0`
-- 单独关闭某个 Hy4 融合算子：`DLC_HY4_FUSED_IHC=0` / `DLC_HY4_FUSED_INDEXER=0` / `DLC_HY4_FUSED_WINDOW=0` / `DLC_HY4_FUSED_ENGRAM=0` / `DLC_HY4_DLC_ENGRAM_HASH=0` / `DLC_HY4_FAST_LM_HEAD=0`
-- 单独关闭 P0/P1 新增优化：`DLC_HY4_SWA_GLOBAL_CACHE=0` / `DLC_HY4_FAST_ROUTER=0` / `DLC_HY4_FUSED_DFLY_EH=0` / `DLC_HY4_GLOBAL_INDEXPOOL=0` / `DLC_HY4_FUSED_IHC_BOUNDARY=0` / `DLC_HY4_FUSED_DFLY_PREP=0` / `DLC_HY4_FLASH_SWA_PREFILL=0`
-- 单独关闭 P2 新增优化：`DLC_HY4_FAST_SPEC_PREP=0` / `DLC_HY4_DFLY_GRAPH_PREP=0` / `DLC_HY4_DFLY_SHARED_KV=0` / `DLC_HY4_DSA_MULTI_QUERY=0` / `DLC_HY4_INDEXPOOL_V2=0` / `DLC_HY4_MOE_PREFILL_PERMUTE=0` / `DLC_HY4_FUSED_ASYNC_SPEC=0`
-- 单独关闭 P3 新增优化：`DLC_HY4_FUSED_SANDWICH_IHC=0` / `DLC_HY4_ENGRAM_HASH_V2=0` / `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM=0` / `DLC_HY4_MERGE_ASYNC_D2H=0` / `DLC_HY4_DSA_BITMAP_UNION=0` / `DLC_HY4_FUSED_MLA_QKV_NORM=0` / `DLC_HY4_FUSED_SIGMOID_GATE_MUL=0` / `DLC_HY4_CACHE_POS_I32=0`
-- 单独关闭 P4 新增优化：`DLC_HY4_DSA_VERIFY_SPLITKV=0` / `DLC_HY4_FLASH_SWA_DECODE=0` / `DLC_HY4_MLA_Q_ABSORB_CAT=0` / `DLC_HY4_SYNC_SPEC_PREPARE=0` / `DLC_HY4_GREEDY_LOCAL_ARGMAX=0` / `DLC_HY4_DFLY_BF16_LM_HEAD=0` / `DLC_HY4_AR_IHC_FUSE=0`
-- 单独关闭 FP8 专题开关（默认全 `0`）：`DLC_HY4_FP8_ENGRAM=0` / `DLC_HY4_FP8_KV=0` / `DLC_HY4_FP8_INDEXPOOL=0`
+- 关闭全图回退 eager（同时自动关闭 DFly 图回放）：将 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` 替换为 `--enforce-eager`
+- 关闭 FP8 开关回退纯 BF16（默认即为 `0`）：移除或设为 `DLC_HY4_FP8_ENGRAM=0` / `DLC_HY4_FP8_KV=0` / `DLC_HY4_FP8_INDEXPOOL=0`
 - 关闭 DFly 投机解码：去掉 `--speculative-config`
 - 算子库紧急回退：
   ```bash

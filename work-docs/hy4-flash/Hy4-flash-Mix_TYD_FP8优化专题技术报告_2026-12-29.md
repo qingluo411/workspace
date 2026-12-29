@@ -4,7 +4,7 @@
 > **硬件环境**：8× Chipltech TYD v2（`DLC_TPU_VERSION=2`，64 GiB HBM/卡，双 XYS，128×128 MXU，16 MB VMEM/XYS，1 MB SMEM，32 MB CMEM，512B 内层内存对齐）  
 > **目标模型**：`/data/models/Hy4-flash-Mix`（42 层混合 MLA [30 SWA-512 + 12 DSA] + 12 层 IndexPool + 512 专家 W4A16 AWQ MoE + 2 层超大 Engram 表 + 5 层 DFly-5 投机草稿）  
 > **核心目标场景**：64K 输入 + 512 输出 + 95% 共享前缀缓存命中（并发 C=1–8）  
-> **交付仓库与分支**：`DLC_Custom_Kernel`（`hy4-flash-release` @ `e3d200705`）、`vllm-cl`（`hy4-flash-release` @ `8b08e454`）、`work-docs`（`main`）
+> **交付仓库与分支**：`DLC_Custom_Kernel`（`hy4-flash-release` @ `e3d200705`）、`vllm-cl`（`hy4-flash-release` @ `e184ebe9`）、`work-docs`（`main`）
 
 ---
 
@@ -347,5 +347,5 @@ Packed 4-Pool FP8 IndexPool Block: int32[num_blocks, 17, 128]  (8,704 B / 64 poo
 ## 8. 交付分支与提交记录
 
 - **`DLC_Custom_Kernel`**（`hy4-flash-release`）：`e3d200705`（已 rebase 至 `origin/main` `c708d2477`；含 16 个 Hy4 FP8 设备端源码与头文件、13 个 FP8 算子及全量详细架构/位运算/DMA 注释）
-- **`vllm-cl`**（`hy4-flash-release`）：`8b08e454`（已 rebase 至 `origin/main` `c3964dbd`；含 10 个 C++ FP8 算子注册、Pillar A/B/C 运行时无侵入接入、VL 3D MRoPE 路径与纯 CPU 单元测试）
+- **`vllm-cl`**（`hy4-flash-release`）：`e184ebe9`（已 rebase 至 `origin/main` `c3964dbd`；含 10 个 C++ FP8 算子注册、Pillar A/B/C 运行时无侵入接入、VL 3D MRoPE 路径与纯 CPU 单元测试）
 - **`work-docs`**（`main`）：同步更新本专题深度技术报告与分场景部署指南
