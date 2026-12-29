@@ -1,7 +1,7 @@
 # Hy4-flash-Mix 在 Chipltech TYD（8×DLC）上的部署与测试指南
 
 > **适用对象**：需要将 `Hy4-flash-Mix` 模型部署到 8×TYD 加速器并提供生产级 OpenAI 兼容服务（支持文本、多模态图片/视频、Prefix Cache、DFly-5 投机解码及概率采样）的研发与测试同事。  
-> **版本日期**：2026-12-29（P0–P4 Wave 1+2B 全量优化已合入，已 rebase 同步上游 `main` 并适配 `torch-cl` `f9a6e4dad8`）
+> **版本日期**：2026-12-29（P0–P4 Wave 1+2B + FP8 专题 Pillar A/B/C 全量合入，已 rebase 同步上游 `main` 并适配 `torch-cl` `f9a6e4dad8`）
 
 ---
 
@@ -33,8 +33,8 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `5efc224f`（已 rebase 至 `main` `c3964dbd` + P4 Wave 1+2B） | DLC 平台适配、25 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化（Split-KV DSA Verify、Flash-SWA 统一 Decode、MLA Q Absorb+Cat、Sync Spec 单次打包 H2D、Target Greedy Local Argmax、DFly BF16 `lm_head`、79 处 `AR + iHC Sandwich` 融合、Sandwich iHC、VPU 去重 DSA、MLA QKV+Norm/SigMul/pos-i32 融合），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
-| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `635053a30`（已 rebase 至 `main` `481582bfd` + P4 4 新核 + SWA 升级） | 累计新增 54 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 8 核 + P3 5 核 + P4 新增 4 核：`hy4_dsa_verify_splitkv_576` / `hy4_mla_q_absorb_cat_576` / `hy4_sync_spec_prepare` / `hy4_allreduce_ihc_sandwich_3072` + 升级 `hy4_swa_prefill_576`），并合入上游 `#9055` / `#6208` / `#8986` / `#8799`；算子库共 **3,163** 核 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `8b08e454`（已 rebase 至 `main` `c3964dbd` + P4 + FP8 Pillar A/B/C） | DLC 平台适配、38 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化 + FP8 专题三支柱（`DLC_HY4_FP8_ENGRAM` / `DLC_HY4_FP8_KV` / `DLC_HY4_FP8_INDEXPOOL`，默认关闭 `0`，`3.12×` 总 KV 容量 / 8 路 64K 并发 `174 tok/s`），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `545b339ec`（已 rebase 至 `main` `c708d2477` + P4 + FP8 13 核） | 累计新增 67 个 Hy4 专属设备端算子（含 P0–P4 54 核 + FP8 专题 13 核：Engram FP8 量化打包与融合查找 2 核、Hybrid FP8 MLA KV 写入/SWA/DSA 5 核、Packed FP8 IndexPool 2 核、W8A16-FP8 GEMM 4 核），并合入上游 `#9086` / `#9055` / `#6208` / `#8986` / `#8799` |
 | **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
 > **说明**：Hy4 新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，无需在 `pytorch` 仓维护 Hy4 私有分支；仅需确保 `pytorch` 处于配套的 `origin/main`（`>= f9a6e4dad8`）。
@@ -263,6 +263,21 @@ print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelR
 | `DLC_HY4_FUSED_GATED_MLA` | `0` | 默认关闭（该核采用行主序+固定 `ah=16` 分块，实测慢于列主序 GEMM + `fused_sigmoid_gate_mul`） |
 | `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持 `0`**） |
 | `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅调试用） |
+
+### 3.3 FP8 显存压缩与高并发扩展开关（默认关闭 `0`，按需组合启用）
+
+FP8 专题新增三项**彼此独立、即插即用（无需离线重转模型权重）**的开关，详见《[Hy4-flash-Mix_TYD_FP8优化专题技术报告_2026-12-29.md](Hy4-flash-Mix_TYD_FP8优化专题技术报告_2026-12-29.md)》：
+
+| 环境变量 | 默认值 | 说明与 8×TYD 实测收益 |
+|---|---|---|
+| `DLC_HY4_FP8_ENGRAM` | `0` | **[FP8 Pillar A]** 在线将 2 层超大 Engram 表量化打包为四行零 padding FP8 E4M3FN：单卡模型显存 **`30.2 → 22.47 GiB`（省 7.73 GiB/卡、整机省 61.8 GiB）**，KV 容量 `+27.5%`（64K 并发 `3.34×`），C=4 吞吐反超 BF16（`105.0 tok/s`） |
+| `DLC_HY4_FP8_INDEXPOOL` | `0` | **[FP8 Pillar C]** 将 12 层 IndexPool 压缩为 `int32[B, 17, 128]`（`8,704 B/块`，**15.06× 压缩**），且与 256-token 前缀缓存块严格 1:1 对齐（修复 BF16 256-row 潜在前缀块覆盖问题），兼容 VL 3D MRoPE；叠加 Pillar A 达 `3.62×` 64K 并发且 C=1/C=2 更优 |
+| `DLC_HY4_FP8_KV` | `0` | **[FP8 Pillar B]** 开启单张量 Hybrid FP8 MLA KV Cache（`int32[B, 328, 128]`，`167,936 B/块`，**2.341× 压缩**，512 维 NoPE FP8 + 64 维 RoPE 100% 无损 BF16）；叠加 Pillar A+C 实现 **`3.12×` 总 KV 容量（543,650 tokens / 4,721 blocks，64K 并发 `8.17×`）**，解锁 8 路 64K 并发 **`174.02 tok/s`**！ |
+
+> **生产组合建议**：
+> - **中小并发低延迟推荐（C=1–4）**：`DLC_HY4_FP8_ENGRAM=1 DLC_HY4_FP8_INDEXPOOL=1`（零 KV 解压开销，64K 并发 `3.62×`，WARM C=1 `49.9 tok/s` / C=2 `81.6 tok/s`）。
+> - **超高并发 / 64K–128K 长上下文推荐（C=4–8+）**：`DLC_HY4_FP8_ENGRAM=1 DLC_HY4_FP8_KV=1 DLC_HY4_FP8_INDEXPOOL=1`（64K 并发 **`8.17×`**，WARM C=6 **`143.0 tok/s`** / C=8 **`174.0 tok/s`**，64K 三针召回 100%）。
+> - **纯省显存极简档**：仅开 `DLC_HY4_FP8_ENGRAM=1`（C=4 **`105.0 tok/s`**）。
 
 ---
 
@@ -752,6 +767,15 @@ VLLM_PLUGINS=dlc,dlc_patches \
 > - **同步 `O2`（`--no-async-scheduling` + `N=5`）**：在 COLD 64K（**`27.40 s`**）、WARM C=1（**`11.09 s / 46.18 tok/s`**）与 WARM C=4（**`20.59 s / 99.45 tok/s`**）上创下全场最高吞吐，且贪心输出逐字一致。
 > - **融合异步 `O3`（`--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3` + `N=5`）**：经 P3-1A/1B/P3-2 补齐后，**COLD 64K 已从 P2 的 `33.37 s` 暴降至 `27.37 s`（反超同步！）**，WARM C=2 从 `14.83 s` 提至 **`12.92 s（79.28 tok/s`）**，WARM C=4 从 `23.43 s` 提至 **`21.21 s（96.55 tok/s`）**，全档位已与同步模式基本拉齐且在 C=2 更稳健。两种模式均已通过 VL + 概率采样 + FULL 图全量门禁。
 
+### 7.3 FP8 专题 8×TYD 实测容量与 64K 高并发对照（Sync `O2` + DFly-5）
+
+| 配置（`ENGRAM/KV/INDEXPOOL`） | 模型显存/卡 | GPU KV 容量 | 64K 最大并发 | COLD 64K | WARM C=1 | WARM C=2 | WARM C=4 | WARM C=6 | WARM C=8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BF16 P4 (`0/0/0`)** | ~30.20 GiB | 174,230 tok | `2.62×` | 27.37 s | 9.60 s (53.3) | 11.08 s (92.4) | 19.90 s (102.9) | — | — |
+| **Pillar A (`1/0/0`)** | **22.47 GiB** | 222,020 tok | `3.34×` | **27.27 s** | 10.41 s (49.2) | 12.80 s (80.0) | **19.51 s (105.0)** | — | — |
+| **Pillar A+C (`1/0/1`)** | **22.47 GiB** | 241,251 tok | `3.62×` | **27.32 s** | **10.26 s (49.9)** | **12.55 s (81.6)** | 20.72 s (98.8) | — | — |
+| **Pillar A+B+C (`1/1/1`)** | **22.47 GiB** | **543,650 tok** | **`8.17×` (3.12×)** | 32.04 s | 10.82 s (47.3) | 12.82 s (79.9) | 22.25 s (92.0) | **21.48 s (143.0)** | **23.54 s (174.0)** |
+
 ---
 
 ## 8. 常见问题排查与回退方案
@@ -788,6 +812,7 @@ VLLM_PLUGINS=dlc,dlc_patches \
 - 单独关闭 P0/P1 新增优化：`DLC_HY4_SWA_GLOBAL_CACHE=0` / `DLC_HY4_FAST_ROUTER=0` / `DLC_HY4_FUSED_DFLY_EH=0` / `DLC_HY4_GLOBAL_INDEXPOOL=0` / `DLC_HY4_FUSED_IHC_BOUNDARY=0` / `DLC_HY4_FUSED_DFLY_PREP=0` / `DLC_HY4_FLASH_SWA_PREFILL=0`
 - 单独关闭 P2 新增优化：`DLC_HY4_FAST_SPEC_PREP=0` / `DLC_HY4_DFLY_GRAPH_PREP=0` / `DLC_HY4_DFLY_SHARED_KV=0` / `DLC_HY4_DSA_MULTI_QUERY=0` / `DLC_HY4_INDEXPOOL_V2=0` / `DLC_HY4_MOE_PREFILL_PERMUTE=0` / `DLC_HY4_FUSED_ASYNC_SPEC=0`
 - 单独关闭 P3 新增优化：`DLC_HY4_FUSED_SANDWICH_IHC=0` / `DLC_HY4_ENGRAM_HASH_V2=0` / `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM=0` / `DLC_HY4_MERGE_ASYNC_D2H=0` / `DLC_HY4_DSA_BITMAP_UNION=0` / `DLC_HY4_FUSED_MLA_QKV_NORM=0` / `DLC_HY4_FUSED_SIGMOID_GATE_MUL=0` / `DLC_HY4_CACHE_POS_I32=0`
+- 单独关闭 FP8 专题开关（默认全 `0`）：`DLC_HY4_FP8_ENGRAM=0` / `DLC_HY4_FP8_KV=0` / `DLC_HY4_FP8_INDEXPOOL=0`
 - 关闭 DFly 投机解码：去掉 `--speculative-config`
 - 算子库紧急回退：
   ```bash
