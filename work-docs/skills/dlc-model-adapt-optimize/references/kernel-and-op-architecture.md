@@ -73,3 +73,14 @@ Chipltech TYD 关键硬件参数（设计核前必须先算账）：
 3. **偶步长 VMEM 写（如 stride=2/4/6）存在 8-bank 冲突**：当 `cur > 4` 时不得用 `v_f32_st_tnsr_st_msk`，须改用 `store8_128_stride_with_stmask`（奇步长如 `1/7/9` 原生无冲突）。
 4. **禁止在 DLC 核内使用 `[&]` 捕获 C++ lambda**（触发 LLVM stack store pseudo 断言崩溃）。
 5. **新核上真卡前必须先过 `DLC_SYN_USE_SIM=1 DLC_SYN_BLOCKING=1` 零告警验证**（覆盖奇数 `T`、满 32-bit 掩码、跨 128-lane 边界等极端用例），杜绝挂卡风险。
+
+
+## P4 新增 TYD 底层硬件与 ISA 黄金铁律（2026-12-29 实机踩坑固化）
+
+1. **DLC 256-BF16 VMEM 物理布局是 128-Split 交错而非相邻配对**：在 128 个 32-bit word（256 个 BF16 元素）中，lane `0..127` 的低 16 位（`unpack_16b(..., 0)`）存放元素 `0..127`，高 16 位（`unpack_16b(..., 1)`）存放元素 `128..255`；手工做向量切片/拼接（如 `hy4_mla_q_absorb_cat_576` 拆分 `192+64`）必须按 128-split 索引提取。
+2. **`gemm::Gemm_vmem` 非 256 倍数 `aw` 会尾部越界读（`DLCsim` 零初始化会掩盖真卡 NaN！）**：当 `aw=192` 等非 256 倍数时，`push_bw256_aw128_bf16` 在 `iaw=128` 仍会读取右矩阵 VMEM 的 `128..255` 行，若未为 B 分配 `ALIGN256(aw)` 行并对尾部 `[aw, ALIGN256(aw))` 显式清零，`0.0 * stale_NaN = NaN` 仅在真实 TYD 硬件（脏 VMEM）上爆发；同样需将 `ah` 补齐 `ALIGN8` 并清零尾行。
+3. **小 `T` 瘦矩阵（如 `[8, 12288] @ [12288, 3..12]`）优先用 `stride=0` 广播向量 FMA 替代反复 `m_fakemul` MXU**：当每轮 MXU 仅填充少量有效行且 K 方向需数十次 `push_gstf + m_fakemul + m_pop_mrf` 串行停顿时，将权重预转置为 `[K/128, 8, 128]` FP32 并用 `v_f32_ld_tnsr_st_msk(..., stride=0, mask=255)` 广播 token 向量做纯 VPU FMA，可将计算周期压缩 **2.5×–25×** 且提升至真 FP32 精度。
+4. **同步 `O2` 小张量 H2D 固定延迟与 6 KB 随机 DMA 阈值**：
+   - `DLC_SYN_COPY_ASYNC=O2` 下每次独立小张量 `.copy_()` H2D 均有 `0.5–1.1 ms` 同步往返开销，应将同一步的元数据打包为单次 int32 H2D + 1 个设备端解包核（如 `hy4_sync_spec_prepare`）；
+   - TYD 单次 HBM DMA 描述符固定开销约 `~0.58 µs`，超过数百次 6 KB 随机页内小 DMA 会慢于 3 MB 顺序流式读，此时优先用 **双 XYS Split-KV + CMEM 在线合并** 折半 HBM 流量。
+5. **融合小包 `AllReduce + 后处理` 2-hop CMEM 范式**：利用 `[28 MiB, 31 MiB)` 独立 CMEM 槽与 `340..419` 独占同步标志（绕开 DLCCL `[0, 28 MiB)` 与 31 MiB `GARBAGE`），通过 `c10::dlc::GetDeviceMinorById` 传递 `device_ids_vec`（零 `pytorch` 改动）；由 XYS0 发起 3 路组内 `rdma_h2c_raw` 并与双 XYS 的 HBM 权重/残差预取 100% 重叠，组内按固定物理序 `0,1,2,3` FP32 累加、组间 `selfPhys ^ 4` 对称相加，无需退出 `sync_all_devices` 即可满足严格因果无竞态且跨 8 卡 **0 比特差**；注意在 PyTorch `nn.Module` 上缓存跨层目标模块引用时必须用 1-tuple（如 `_dlc_ar_consumer_ref = (boundary,)`），避免触发 `_modules` 子模块循环导致权重加载 `named_parameters` 漏参。

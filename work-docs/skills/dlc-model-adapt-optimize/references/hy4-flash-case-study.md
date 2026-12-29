@@ -17,6 +17,8 @@
 | **P2 + 上游 `main` Rebase + `pytorch f9a6e4dad8`（Sync `O2`）** | **`31.33 s`** (**`-29.5%`**) | **`11.33 s` (`45.17 tok/s`, `+54.2%`)** | **`12.88 s` (`79.48 tok/s`, `+54.0%`)** | **`23.05 s` (`88.84 tok/s`, `+37.4%`)** | 同步上游 `#9055` W4A16 MoE、`#6208` TYD BF16 MatMul、`#8986` RoPE、`#268` MLA `BMTRANS`，全档刷新纪录 |
 | **P3（3A+3B+3C，Sync `O2`）** | **`27.40 s`** (**`-38.4%`**) | **`11.09 s` (`46.18 tok/s`, `+57.7%`)** | `14.00 s` (`73.12 tok/s`) | **`20.59 s` (`99.45 tok/s`, `+53.8%`)** | P3 5 新核（Sandwich iHC、Engram v2、VPU-Dedup DSA `t_q≥32`、MLA QKV+Norm、4 路交错 SigMul）+ `pos_i32` 单次缓存；32K Prefill `-18.8%`（峰值 `2,655 tok/s`） |
 | **P3（3A+3B+3C，Fused Async `O3`）** | **`27.37 s`** (**`-38.4%`**) | `11.13 s` (`45.98 tok/s`, `+57.0%`) | **`12.92 s` (`79.28 tok/s`, `+53.6%`)** | **`21.21 s` (`96.55 tok/s`, `+49.3%`)** | 异步纯 Prefill CPU Engram + 合并异步 D2H 流，异步 COLD 反超同步、C=2 较 P2 异步 `+14.8%` |
+| **P4（Wave 1 + Wave 2B，Sync `O2`）** | **`27.37 s`** (**`-38.4%`**) | **`9.60 s` (`53.34 tok/s`, `+82.1%`)** | **`11.08 s` (`92.42 tok/s`, `+79.1%`)** | **`19.90 s` (`102.91 tok/s`, `+59.2%`)** | 4 新核 + SWA 升级（Split-KV DSA、Flash-SWA Decode、MLA Q Absorb+Cat、Sync Spec 打包 H2D、79× 2-hop CMEM AR+iHC 向量 FMA 融合）+ Greedy 局部 Argmax + DFly BF16 `lm_head`；Sync `O2` 全档反超 Async `O3` |
+| **P4（Wave 1 + Wave 2B，Fused Async `O3`）** | **`27.29 s`** (**`-38.6%`**) | **`9.80 s` (`52.24 tok/s`, `+78.4%`)** | **`11.67 s` (`87.76 tok/s`, `+70.0%`)** | **`20.57 s` (`99.57 tok/s`, `+54.0%`)** | Async `O3` 同步获得核内 + 79× AR+iHC + Local Argmax 全套提速，C=1/C=2/C=4 均较 P3 显著提升 |
 
 ---
 
@@ -49,3 +51,12 @@
   2. **P3-7B（通信计算融合）**：协同 `dlcl`/`torch-cl` 融合 84× `AllReduce + Sandwich RMSNorm`；
   3. **P3-6（FP8 全栈量化乘数）**：`fp8_ds_mla` KV Cache + IndexPool FP8 量化，带宽砍半 + 单卡 64K 容量 `+76%`；
   4. **P3-10B（动态投机截断）**：利用 `confidence_head` 降低低置信度草稿步的无效验证开销。
+
+
+### P4（Wave 1 + Wave 2B 已落地 — Decode C=1/C=2 破墙，FP8 独立专题待推）
+- **Decode 瓶颈实证**：全速图内 Profiling 揭示同步 `O2` 下 5 次小张量 H2D（`3.77 ms`）、全词表 FP32 Logits AllGather（`3.3 ms`）、79× `AllReduce + iHC Sandwich`（`7.9–9.3 ms`）及 30L SWA 回退/47L MLA Q cat/12L DSA Verify 是核心硬墙；
+- **三大硬件级突破**：
+  1. **6 KB 随机 DMA vs 3 MB 流式页读权衡**：`512` 次 6 KB 随机 DMA 耗 `0.30 ms`（描述符固定成本 ~0.58 µs），千级随机 DMA 反而劣于流式读；改用 **双 XYS Split-KV + CMEM 在线合并**直接减半 HBM 页读（`T=6` **1.50×**）；
+  2. **同步 `O2` H2D 打包 + Target Greedy Local Argmax**：单核打包 5 次小 H2D 节省 `2.5 ms/step`，局部 Argmax（48B 同步替代 3–12 MB 全词表 FP32 AllGather）再省 `2.5 ms/step`；
+  3. **2-hop 层次化 CMEM `AR + iHC Sandwich` 融合 + 向量 FMA**：复用 `[28 MiB, 29.125 MiB)` 独立 CMEM 槽与 `340..347` 同步标志，将 384 KB `fn_weight` 与残差 HBM 预取 100% 掩蔽在 Hop 1 RDMA 传输窗口内，同时用纯向量 FMA 替代 `ihc_matmul` 中 48 次串行 `m_fakemul/m_pop_mrf` 停顿（周期骤降 **2.59×**），在 `T=6` 下融合整套 `AR + iHC` 仅需 **`68.2 µs`**（快于单独 `dist.all_reduce` 的 `71.0 µs`），且固定顺序累加保证 **跨 8 卡 0 比特差**。
+- **MMAR 实证排雷**：上游 `torch.dlc_matmul_allreduce_col_major_` 在 `down_proj (3072×3072)` 全线 0.52×–0.81× 倒退且 `o_proj` 与列主序权重存在数值错误，验证“通信算子接入必须先做 8 卡微基准与数值对拍”。

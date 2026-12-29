@@ -1,7 +1,7 @@
 # Hy4-flash-Mix 在 Chipltech TYD（8×DLC）上的部署与测试指南
 
 > **适用对象**：需要将 `Hy4-flash-Mix` 模型部署到 8×TYD 加速器并提供生产级 OpenAI 兼容服务（支持文本、多模态图片/视频、Prefix Cache、DFly-5 投机解码及概率采样）的研发与测试同事。  
-> **版本日期**：2026-12-28（P0 + P1 + P2 全量优化已合入，已 rebase 同步上游 `main` 并适配 `torch-cl` `f9a6e4dad8`）
+> **版本日期**：2026-12-29（P0–P4 Wave 1+2B 全量优化已合入，已 rebase 同步上游 `main` 并适配 `torch-cl` `f9a6e4dad8`）
 
 ---
 
@@ -33,8 +33,8 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `04f0a9cd`（已 rebase 至 `main` `36b3d696` + P3A/3B/3C） | DLC 平台适配、21 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P3 全套 64K 优化（Sandwich iHC、VPU 去重 DSA、MLA QKV+Norm/SigMul/pos-i32 融合、异步 Prefill CPU Engram + 合并 D2H），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
-| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `2f11e590e`（已 rebase 至 `main` `5deea39b8` + P3 5 核） | 累计新增 50 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 8 核 + P3 新增 5 核：`ihc_sandwich_boundary_3072` / `hy4_engram_ngram_hashes_v2` / `hy4_dsa_bitmap_union_576` / `hy4_mla_qkv_split_norm` / `hy4_sigmoid_gate_mul_inplace`），并合入上游 `#9055` / `#6208` / `#8986`；算子库共 **3,159** 核 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `5efc224f`（已 rebase 至 `main` `c3964dbd` + P4 Wave 1+2B） | DLC 平台适配、25 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化（Split-KV DSA Verify、Flash-SWA 统一 Decode、MLA Q Absorb+Cat、Sync Spec 单次打包 H2D、Target Greedy Local Argmax、DFly BF16 `lm_head`、79 处 `AR + iHC Sandwich` 融合、Sandwich iHC、VPU 去重 DSA、MLA QKV+Norm/SigMul/pos-i32 融合），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `635053a30`（已 rebase 至 `main` `481582bfd` + P4 4 新核 + SWA 升级） | 累计新增 54 个 Hy4 专属设备端算子（30 个 `topk2176` 稀疏注意力 + 7 个基础融合核 + P1/P2 8 核 + P3 5 核 + P4 新增 4 核：`hy4_dsa_verify_splitkv_576` / `hy4_mla_q_absorb_cat_576` / `hy4_sync_spec_prepare` / `hy4_allreduce_ihc_sandwich_3072` + 升级 `hy4_swa_prefill_576`），并合入上游 `#9055` / `#6208` / `#8986` / `#8799`；算子库共 **3,163** 核 |
 | **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
 > **说明**：Hy4 新算子采用「`DLC_Custom_Kernel` 编译为设备端 `.so` + `vllm-cl/csrc/hy4_flash_ops.cpp` 通过 `TORCH_LIBRARY_FRAGMENT(_C_dlc, ...)` 注册为 PyTorch op」的分层方式，无需在 `pytorch` 仓维护 Hy4 私有分支；仅需确保 `pytorch` 处于配套的 `origin/main`（`>= f9a6e4dad8`）。
@@ -253,6 +253,13 @@ print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelR
 | `DLC_HY4_FUSED_MLA_QKV_NORM` | `1` | **[P3]** `hy4_mla_qkv_split_norm`：47 层融合 `qkv.split + q/kv 双 RMSNorm + contiguous k_pe`（支持 `q=1024/1536`，2.93×–6.40×） |
 | `DLC_HY4_FUSED_SIGMOID_GATE_MUL` | `1` | **[P3]** `hy4_sigmoid_gate_mul_inplace`：47 层 4 路交错 V0/V1 快速 Sigmoid 就地门控乘（零中间张量分配，64K C=1 净提速 +10.8%） |
 | `DLC_HY4_CACHE_POS_I32` | `1` | **[P3]** `HYV4FlashModel` / `HYV4DFlyModel` 单步 `pos_i32` 单次转换缓存（47+12 层 59 次 cast 压至 2 次，FULL 图安全） |
+| `DLC_HY4_DSA_VERIFY_SPLITKV` | `1` | **[P4]** `hy4_dsa_verify_splitkv_576`：64K DSA Verify 双 XYS Split-KV + CMEM 合并（`4≤t_q≤12` 1.14×–1.50×，`12<t_q<32` 自动切 `bitmap_union bq=12`） |
+| `DLC_HY4_FLASH_SWA_DECODE` | `1` | **[P4]** 统一 30 层 SWA Decode/Verify 走升级版 `hy4_swa_prefill_576`（含图捕获与零长保护）并跳过 SWA 层无效 `indexer`（1.43×–1.70×） |
+| `DLC_HY4_MLA_Q_ABSORB_CAT` | `1` | **[P4]** `hy4_mla_q_absorb_cat_576`：47 层融合 `q.split + bmm(q_nope, W_UK_T) + cat(ql_nope, q_pe)`（`T≤256` 1.57×–2.45×） |
+| `DLC_HY4_SYNC_SPEC_PREPARE` | `1` | **[P4]** `hy4_sync_spec_prepare`：同步 `O2` 下 5 次小张量 H2D 合并为 1 次打包 H2D + 单核解包（`-2.3 to -2.8 ms/step`） |
+| `DLC_HY4_GREEDY_LOCAL_ARGMAX` | `1` | **[P4]** Target Greedy 局部 Argmax（用 48B 跨卡同步替代全词表 FP32 Logits AllGather，精确 FP32 逐字一致） |
+| `DLC_HY4_DFLY_BF16_LM_HEAD` | `1` | **[P4]** DFly 5 层草稿 `lm_head` 使用 BF16 列主序缓存权重（Target 保持 FP32，1.87×） |
+| `DLC_HY4_AR_IHC_FUSE` | `1` | **[P4]** `hy4_allreduce_ihc_sandwich_3072`：79 处 TP 边界融合 2-hop CMEM AllReduce + Sandwich RMSNorm + 向量 FMA iHC（`1≤T≤32`, 1.23×–1.60×，跨 8 卡 0 比特差） |
 | `DLC_HY4_FUSED_GATED_MLA` | `0` | 默认关闭（该核采用行主序+固定 `ah=16` 分块，实测慢于列主序 GEMM + `fused_sigmoid_gate_mul`） |
 | `DLC_DFLY_STATS` | `0` | 设为 `1` 时在进程退出打印 DFly 真实接受率与逐位置接受率（**注意：开启会引入每步 D2H 同步，正式压测请保持 `0`**） |
 | `DLC_PROFILE_DECODE` | `0` | 设为 `1` 时开启单步模块级耗时统计（仅调试用） |
@@ -277,7 +284,7 @@ Hy4-flash-Mix 在 8×TYD 上提供**投机解码服务（DFly）**与**非投机
 | **并发与图模式** | `--max-num-seqs 4~16` + `FULL_DECODE_ONLY`（含 DFly 融合全图） | `--max-num-seqs 32+` + `FULL_DECODE_ONLY` |
 
 > **为什么两种模式的 `--async-scheduling` 与 `DLC_SYN_COPY_ASYNC` 推荐不同？**
-> - **投机服务（DFly）的同步 vs 融合异步选型（P2-3d 落地后）**：P2 新增的 `hy4_async_spec_prepare`（`DLC_HY4_FUSED_ASYNC_SPEC=1`）已将异步投机图外 ~35 个纠偏/M-RoPE 漂移/scatter 算子融合为单核（`7.6×` 提速），配合 `DLC_SYN_COPY_ASYNC=O3` 使 64K **Warm C=1 创下全场最快 `11.52s（44.45 tok/s）`**（反超同步 `11.76s`），且已通过 VL + 概率采样全量验证。不过由于异步模式目前仍会禁用 CPU Engram Hash 预计算（导致 COLD 64K 多耗 `+1.7s`）且多并发存在 1-step 管线滞后与 `prepare_inputs_event` 等待，在 **COLD 64K（`31.66s` vs `33.37s`）** 与 **Warm C=2/C=4（`78.08 / 88.49` vs `69.07 / 87.42 tok/s`）** 上仍以 **`--no-async-scheduling` + `O2`/`O3`** 综合最优（剩余两项异步缺口已纳入 P3-1/P3-2 计划）。
+> - **投机服务（DFly）的同步 vs 融合异步选型（P4 Wave 1+2B 落地后）**：P4 落地 `hy4_sync_spec_prepare`（打包消除同步 `O2` 5 次小 H2D 往返）、Target Greedy Local Argmax 与 79 处 `AR + iHC` 融合后，**`--no-async-scheduling` + `DLC_SYN_COPY_ASYNC=O2`** 已在 64K + 95% 命中场景下全面反超异步 `O3`（**COLD `27.37s`、C=1 `9.60s / 53.34 tok/s`、C=2 `11.08s / 92.42 tok/s`、C=4 `19.90s / 102.91 tok/s`**；对比异步 `O3` `27.29s / 52.24 / 87.76 / 99.57 tok/s`），因此交互/中小并发投机服务首选同步 `O2`。
 > - **非投机服务为何推荐 `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`**：非投机路径无 `use_async_spec_decode` 纠偏开销，且单步耗时更短（每步产出 1 token，CPU 调度与采样输出回传占比更高）；配合 `DLC_SYN_COPY_ASYNC=O3`（自动为 `to("cpu", non_blocking=True)` 分配 pinned + 512B 对齐缓冲并走 `try_device_layout_async_d2h`），可将本步输出 D2H / CPU 调度与下一步 DLC 图执行真正重叠，显著提升高并发吞吐。
 
 ### 4.1 方案 A（交互/中小并发默认推荐）：DFly 投机 + 同步调度 + FULL 图 + VL 多模态
