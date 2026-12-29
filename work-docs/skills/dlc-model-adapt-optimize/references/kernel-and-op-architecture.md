@@ -86,3 +86,18 @@ Chipltech TYD 关键硬件参数（设计核前必须先算账）：
 5. **融合小包 `AllReduce + 后处理` 2-hop CMEM 范式**：利用 `[28 MiB, 31 MiB)` 独立 CMEM 槽与 `340..419` 独占同步标志（绕开 DLCCL `[0, 28 MiB)` 与 31 MiB `GARBAGE`），通过 `c10::dlc::GetDeviceMinorById` 传递 `device_ids_vec`（零 `pytorch` 改动）；由 XYS0 发起 3 路组内 `rdma_h2c_raw` 并与双 XYS 的 HBM 权重/残差预取 100% 重叠，组内按固定物理序 `0,1,2,3` FP32 累加、组间 `selfPhys ^ 4` 对称相加，无需退出 `sync_all_devices` 即可满足严格因果无竞态且跨 8 卡 **0 比特差**；注意在 PyTorch `nn.Module` 上缓存跨层目标模块引用时必须用 1-tuple（如 `_dlc_ar_consumer_ref = (boundary,)`），避免触发 `_modules` 子模块循环导致权重加载 `named_parameters` 漏参。
 
 > 完整通算融合三层范式、CMEM/SyncFlag 隔离表、因果无竞态证明与 5 级验证漏斗详见：[`work-docs/hy4-flash/TYD通算融合开发指南与AR_iHC实践_2026-12-29.md`](../../../hy4-flash/TYD通算融合开发指南与AR_iHC实践_2026-12-29.md)。
+## FP8 专题新增 TYD 底层硬件与工程铁律（2026-12-29 实机沉淀）
+
+1. **`v_row_rotate(x, 0)` 方向与纯 VPU 二叉树打包**：
+   - `v_row_rotate(x, 0)` 方向为 `sublane (s+1) mod 8 → sublane s`（即 `dst[0] = src[1]`），`v_row_rotate(x, 1)` 相反（`dst[0] = src[7]`）。
+   - 借助 `v_row_rotate(x, 0)` + 2~3 层二叉树 `v_f32_sel`，可在纯 VPU 寄存器内完成多 token Scale/RoPE 紧缩打包（如 `hy4_concat_and_cache_mla_fp8` 连续快路径，消除标量循环与碎 DMA，提速 **3.64×**）。
+2. **严禁核内 64-bit 移位掩码**：
+   - `uint64_t` 移位（如 `1ULL << prow`）在 TYD LLVM 后端会生成未定义符号 `__ashldi3`/`__lshrdi3` 导致链接失败；须拆成两个 32-bit 掩码（`lo` / `hi`）。
+3. **VMEM 生命周期互斥别名复用**：
+   - 在 VMEM 紧张（16 MB/XYS）的核内，将时间上严格互斥的阶段缓冲（如排序草稿 `sort_keys_vmem` 复用 `page_vmem_a`、FP8 Ping-Pong 缓冲复用 `vmem_dots + vmem_rowdots`）直接做地址别名复用，可实现 **0 额外 VMEM 开销**。
+4. **KV 压缩扩容后的 `MAX_PAGES` 与 SMEM 上限同步审计**：
+   - 当 FP8 将单机物理块数扩大 3× 以上（如 `1,513 → 4,721+` blocks = `>1.21M` slots），必须同步放大稀疏注意力核中的 `MAX_PAGES`（如 `512 → 1024`，覆盖 `2.09M` slots），否则高容量场景下 SMEM 页表越界。
+5. **复杂核注释沉淀与“零代码变更”自动校验**：
+   - 对通算融合、FP8 位运算/DMA 等高难度核补充详细中文架构/位推导注释后，使用 C++ 去注释脚本比对 `HEAD` 与工作区代码，确保 **0 代码 token 差异**，杜绝因补注释引入隐蔽语法/行为回归。
+
+> 无原生 FP8 指令芯片上的完整 FP8 位推导、布局设计与 `vllm-cl` 集成细节详见：[`fp8-without-native-isa-guide.md`](./fp8-without-native-isa-guide.md)。
