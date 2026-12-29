@@ -33,7 +33,7 @@
 | 仓库 | Git 远端地址 | 分支名 | 已验证 Commit | 说明 |
 |---|---|---|---|---|
 | **`vllm`** | `git@github.com:ChipLTech/vllm.git` | `hy4-flash-release` | `791bad23bc`（基线 `main` `d9af2e9ffa`） | Hy4-flash / VL / Engram / DFly 模型与处理器支持、`dfly` 异步调度放行 |
-| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `8b08e454`（已 rebase 至 `main` `c3964dbd` + P4 + FP8 Pillar A/B/C） | DLC 平台适配、38 个自研算子 C++ 注册（`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化 + FP8 专题三支柱（`DLC_HY4_FP8_ENGRAM` / `DLC_HY4_FP8_KV` / `DLC_HY4_FP8_INDEXPOOL`，默认关闭 `0`，`3.12×` 总 KV 容量 / 8 路 64K 并发 `174 tok/s`），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
+| **`vllm-cl`** | `git@github.com:ChipLTech/vllm-cl.git` | `hy4-flash-release` | `8b08e454`（已 rebase 至 `main` `c3964dbd` + P4 + FP8 Pillar A/B/C） | DLC 平台适配、35 个自研算子 C++ 注册（25 个 P0–P4 + 10 个 FP8 算子，`csrc/hy4_flash_ops.cpp` -> `torch.ops._C_dlc.*`）、FULL DLC 图捕获、P0–P4 全套 64K 优化 + FP8 专题三支柱（`DLC_HY4_FP8_ENGRAM` / `DLC_HY4_FP8_KV` / `DLC_HY4_FP8_INDEXPOOL`，默认关闭 `0`，`3.12×` 总 KV 容量 / 8 路 64K 并发 `174 tok/s`），完整 DFly（VL/概率采样/图融合/单核异步纠偏），并合入上游 `#268` MLA / `#313` LoRA 改进 |
 | **`DLC_Custom_Kernel`** | `git@github.com:ChipLTech/DLC_Custom_Kernel.git` | `hy4-flash-release` | `545b339ec`（已 rebase 至 `main` `c708d2477` + P4 + FP8 13 核） | 累计新增 67 个 Hy4 专属设备端算子（含 P0–P4 54 核 + FP8 专题 13 核：Engram FP8 量化打包与融合查找 2 核、Hybrid FP8 MLA KV 写入/SWA/DSA 5 核、Packed FP8 IndexPool 2 核、W8A16-FP8 GEMM 4 核），并合入上游 `#9086` / `#9055` / `#6208` / `#8986` / `#8799` |
 | **`pytorch`（`torch-cl`）** | `git@github.com:ChipLTech/pytorch.git` | **`main`**（上游主干） | `f9a6e4dad8` | **无 Hy4 专属改动**，但因 `vllm-cl` / `DLC_Custom_Kernel` 已同步上游 `main`，`pytorch` 需同步至 `origin/main`（`>= f9a6e4dad8`）以提供 `#2346`（5 参 `convert_req_index_to_global_index` / `BMTRANS` bmm / strided RMSNorm）与 `#2403`（padded W4A16 MoE）ABI |
 
@@ -188,6 +188,19 @@ ops = [
     # P2 新增 4 核
     "hy4_dsa_shared_kv_q6_576", "hy4_dsa_prefill_group_union_576",
     "hy4_indexpool_select_topk_v2", "hy4_async_spec_prepare",
+    # P3 新增 5 核
+    "ihc_sandwich_boundary_3072", "hy4_engram_ngram_hashes_dlc_v2",
+    "hy4_dsa_bitmap_union_576", "hy4_mla_qkv_split_norm",
+    "hy4_sigmoid_gate_mul_inplace",
+    # P4 新增 4 核
+    "hy4_dsa_verify_splitkv_576", "hy4_mla_q_absorb_cat_576",
+    "hy4_sync_spec_prepare", "hy4_allreduce_ihc_sandwich_3072",
+    # FP8 专题新增 10 算子（对应 13 个设备端 FP8 核）
+    "hy4_engram_quant_pack_fp8", "hy4_engram_lookup_norm_fp8",
+    "hy4_concat_and_cache_mla_fp8", "hy4_swa_prefill_fp8_576",
+    "hy4_dsa_shared_kv_q6_fp8_576", "hy4_dsa_bitmap_union_fp8_576",
+    "hy4_dsa_verify_splitkv_fp8_576", "hy4_indexpool_update_fp8",
+    "hy4_indexpool_select_topk_v2_fp8", "hy4_w8a16_fp8_gemm",
 ]
 missing = [o for o in ops if not hasattr(torch.ops._C_dlc, o)]
 assert not missing, f"Missing custom ops: {missing}"
@@ -196,7 +209,7 @@ print("HYV4FlashVL registered:", "HYV4FlashVLForConditionalGeneration" in ModelR
 '
 ```
 
-确认输出：8 张卡均空闲（`~63.87 GiB free`）、`All 16 Hy4 custom ops registered OK!`、`HYV4FlashVL registered: True`。
+确认输出：8 张卡均空闲（`~63.87 GiB free`）、`All 35 Hy4 custom ops registered OK!`、`HYV4FlashVL registered: True`。
 
 ---
 
@@ -281,30 +294,38 @@ FP8 专题新增三项**彼此独立、即插即用（无需离线重转模型�
 
 ---
 
-## 4. `vllm serve` 生产部署命令
+## 4. `vllm serve` 分场景生产部署方式
 
-> **重要**：请始终从 `/tmp` 或非源码根目录启动服务，避免 Python 误导入未编译的源码目录。
+> **重要**：请始终先 `cd /tmp`（或任意非源码根目录）再启动服务，避免 Python 误导入未编译的源码目录。
 
-### 4.0 投机服务 vs 非投机服务：配置差异与应用场景选型
+### 4.0 场景选型总决策矩阵（按延迟 / 并发 / 上下文长度 / 显存需求一眼选型）
 
-Hy4-flash-Mix 在 8×TYD 上提供**投机解码服务（DFly）**与**非投机标准服务**两种生产模式，二者在调度方式、异步拷贝等级及并发甜点区上存在本质差异，部署前请按业务负载选型：
+Hy4-flash-Mix 在 8×TYD 上提供两个正交选型维度：**① 调度与投机模式（DFly-5 同步 `O2` vs 非投机异步 `O3`）**、**② 精度与显存压缩档位（纯 BF16 vs FP8 Pillar A / A+C / A+B+C）**。不同业务场景请按以下矩阵选择对应部署方案：
 
-| 维度 | 投机服务（DFly，方案 A / 方案 C） | 非投机服务（方案 B） |
-|---|---|---|
-| **典型适用场景** | ① 交互式对话 / Agent / 代码助手（强调低 TPOT）<br>② **中小并发（短上下文 C=1–8；64K 长上下文 C=1–4）**<br>③ 64K 输入 + 95% 共享前缀缓存命中长文本问答 | ① **高并发批处理（C≥16）**、离线批量推理与峰值系统吞吐场景<br>② 极高温度/高随机熵生成（投机接受率偏低时）<br>③ 需极致精简显存（免去 ~1 GiB DFly 草稿权重） |
-| **投机配置** | `--speculative-config '{"method":"dfly","num_speculative_tokens":5,...}'`<br>（P2 后 `N=5` 在 64K C=1–4 全档位均优于 `N=3`，统一推荐 `N=5`） | 不配置 `--speculative-config` |
-| **异步调度开关** | **通用推荐 `--no-async-scheduling`**；单流极致低延迟可选 `--async-scheduling`（P2-3d 已解锁） | **显式开启 `--async-scheduling`** |
-| **`DLC_SYN_COPY_ASYNC`** | 同步用 **`O2` 或 `O3`**（C=2 场景 `O3` 略优）；DFly 融合异步模式**必用 `O3`** | **`O3`**（推荐，配合 `--async-scheduling` 让输出 D2H 真正异步不阻塞主线程） |
-| **Chunked Prefill 预算** | 64K 场景推荐 `--max-num-batched-tokens 4096` | 短/中上下文默认即可；长上下文同样建议 `4096` |
-| **并发与图模式** | `--max-num-seqs 4~16` + `FULL_DECODE_ONLY`（含 DFly 融合全图） | `--max-num-seqs 32+` + `FULL_DECODE_ONLY` |
+| 场景方案 | 典型业务需求 | 投机与调度 | FP8 开关（`ENGRAM/KV/INDEXPOOL`） | 64K KV 容量（单机） | 速度 / 吞吐定位（8×TYD 实测） | 对应命令 |
+|---|---|---|---|---|---|---|
+| **方案 A** | 短/中上下文（≤8K）交互对话、Agent、VL 多模态，**C=1–8 极致单路低延迟** | DFly-5 + 同步 `O2` | 全关 `0/0/0`（BF16） | — | 单路最快（较非投机 C=1 +75%，C=4 +43%），支持图片/视频与概率采样 | [4.1 节](#41-方案-a短中上下文交互对话agentvl-多模态c18-低延迟) |
+| **方案 B** | 短/中上下文 **高并发（C≥16）**、离线批量推理、极高温度随机采样 | 非投机 + 异步 `O3` | 默认 `0/0/0`（显存紧可开 `1/0/0`） | — | 无投机纠偏开销，短/中上下文峰值吞吐 `256–287 tok/s` | [4.2 节](#42-方案-b短中上下文高并发-c16离线批量吞吐) |
+| **方案 C1** | **64K 长上下文极速低延迟档**（C=1–2 或 95% 共享前缀 C=1–4，显存充裕） | DFly-5 + 同步 `O2` | 全关 `0/0/0`（BF16） | `174,230 tok` (`2.62×`) | **同并发单速最快**：COLD `27.37s`、C=1 `53.3 tok/s`、C=2 `92.4 tok/s`、C=4 `102.9 tok/s` | [4.3 节](#43-方案-c164k-超长上下文极速低延迟档bf16c14) |
+| **方案 C2** | **64K 长上下文均衡扩展 + 前缀安全档**（C=1–4，需更大 KV 缓存且零 Prefill 降速） | DFly-5 + 同步 `O2` | **`1/0/1`（Pillar A+C）**<br>或 `1/0/0`（仅 Pillar A） | `241,251 tok` (`3.62×`, +38.5%)<br>`222,020 tok` (`3.34×`, +27.5%) | COLD 零降速（`27.3s`）；`1/0/1` 严格 256-tok 前缀安全（C=1 `49.9` / C=2 `81.6`）；`1/0/0` 在 C=4 达 **`105.0 tok/s` 反超 BF16** | [4.4 节](#44-方案-c264k-超长上下文均衡省显存--前缀安全档fp8-ac-或-ac14) |
+| **方案 D** | **64K–128K 超长上下文高并发 / 系统峰值吞吐首选**（C=4–8+、多路独立长文） | DFly-5 + 同步 `O2` | **`1/1/1`（Pillar A+B+C 全开）** | **`543,650 tok` (`8.17×`, 3.12× BF16!)** | 单卡模型直省 `7.73 GiB`，解锁 **C=6 `143.0 tok/s` / C=8 `174.0 tok/s`（1.69× BF16 峰值，零排队）**；64K 三针召回 100% | [4.5 节](#45-方案-d64k128k-超长上下文高并发峰值吞吐首选fp8-abcc48) |
+| **方案 E** | **64K–128K 超长上下文超高并发批处理**（C≥16，追求离线总吞吐而非单路延迟） | 非投机 + 异步 `O3` | **`1/1/1`（Pillar A+B+C 全开）** | **`543,650 tok` (`8.17×`+)** | 兼顾 3.12× 极大 KV 容量与无投机开销的高并发吞吐（省去 ~1 GiB DFly 权重） | [4.6 节](#46-方案-e64k128k-超长上下文超高并发批处理非投机--fp8-abcc16) |
 
-> **为什么两种模式的 `--async-scheduling` 与 `DLC_SYN_COPY_ASYNC` 推荐不同？**
-> - **投机服务（DFly）的同步 vs 融合异步选型（P4 Wave 1+2B 落地后）**：P4 落地 `hy4_sync_spec_prepare`（打包消除同步 `O2` 5 次小 H2D 往返）、Target Greedy Local Argmax 与 79 处 `AR + iHC` 融合后，**`--no-async-scheduling` + `DLC_SYN_COPY_ASYNC=O2`** 已在 64K + 95% 命中场景下全面反超异步 `O3`（**COLD `27.37s`、C=1 `9.60s / 53.34 tok/s`、C=2 `11.08s / 92.42 tok/s`、C=4 `19.90s / 102.91 tok/s`**；对比异步 `O3` `27.29s / 52.24 / 87.76 / 99.57 tok/s`），因此交互/中小并发投机服务首选同步 `O2`。
-> - **非投机服务为何推荐 `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`**：非投机路径无 `use_async_spec_decode` 纠偏开销，且单步耗时更短（每步产出 1 token，CPU 调度与采样输出回传占比更高）；配合 `DLC_SYN_COPY_ASYNC=O3`（自动为 `to("cpu", non_blocking=True)` 分配 pinned + 512B 对齐缓冲并走 `try_device_layout_async_d2h`），可将本步输出 D2H / CPU 调度与下一步 DLC 图执行真正重叠，显著提升高并发吞吐。
+> **两大核心选型原理解析**：
+> 1. **为何投机服务用 `--no-async-scheduling + O2`，而非投机服务用 `--async-scheduling + O3`？**
+>    - **投机服务（DFly-5）**：P4 落地 `hy4_sync_spec_prepare`（打包消除同步 `O2` 5 次小 H2D 往返）、Target Greedy Local Argmax 与 79 处 `AR + iHC` 融合后，**`--no-async-scheduling` + `DLC_SYN_COPY_ASYNC=O2`** 已在 64K + 95% 命中场景下全面快于异步 `O3`（COLD `27.37s`、C=1 `53.34` / C=2 `92.42` / C=4 `102.91 tok/s` vs 异步 `O3` `27.29s` / `52.24` / `87.76` / `99.57 tok/s`），且 `N=5` 在全并发档位均优于 `N=3`，因此投机服务统一推荐 **同步 `O2` + `N=5`**。
+>    - **非投机服务**：无 `use_async_spec_decode` 纠偏开销，每步仅产出 1 token，CPU 调度与输出回传占比更高；搭配 `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`（pinned + 512B 对齐真异步 D2H）可将回传/调度与下一步 DLC 图完全重叠，最大化高并发吞吐。
+> 2. **为何 TYD v2 上 BF16 与 FP8 需按并发场景分档？**
+>    - TYD v2 芯片缺少硬件原生 `cvt.f8.f32` / FP8 MXU 指令，FP8 需经 4–5 条 VPU 位运算指令做 FTZ 软件反量化。
+>    - 因此在 **低并发（C=1–2）且 KV 显存不吃紧** 时，纯 **BF16（方案 A / C1）** 单路速度最快（约快 6%–13%）；
+>    - 在 **C=1–4 希望多出 +28%–38% KV 显存、零 Prefill 降速且杜绝 IndexPool 前缀块覆盖风险** 时，选 **FP8 A+C 或 A（方案 C2）**；
+>    - 在 **高并发（C=4–8+）或 64K–128K 超长上下文受限于 KV 容量** 时，全开 **FP8 A+B+C（方案 D / E）** 仅以 ~10% 同并发延迟代价换取 **3.12× 总 KV 容量（543K tokens）**，把整机 64K 峰值吞吐从 `102.9 tok/s` 拉升至 **`174.0 tok/s（+69.1%）`**，且无需离线重转模型权重、精度零掉点。
 
-### 4.1 方案 A（交互/中小并发默认推荐）：DFly 投机 + 同步调度 + FULL 图 + VL 多模态
+---
 
-**适用场景**：交互式对话、Agent、低延迟及中小并发（C=1–8）。相比非投机模式，C=1 提速 **+75%**（`46.85 tok/s`，TPOT `20.6 ms`），C=4 提速 **+43%**，C=8 提速 **+34%**；同时完整支持文本、图片/视频、Prefix Cache、贪心与概率采样混合批。
+### 4.1 方案 A（短/中上下文交互对话、Agent、VL 多模态，C=1–8 低延迟）
+
+**适用场景**：交互式对话、Agent、图文/视频多模态推理及中小并发（C=1–8），追求极致单路低延迟。相比非投机模式，C=1 提速 **+75%**，C=4 提速 **+43%**，C=8 提速 **+34%**；同时完整支持贪心与概率采样混合批。
 
 ```bash
 cd /tmp
@@ -336,14 +357,14 @@ VLLM_PLUGINS=dlc,dlc_patches \
 ```
 
 > **参数说明**：
-> - `draft_sample_method="probabilistic"` 会自动兼容两类请求：当批次全为 `temperature=0` 时自动走 **DFly FULL DLC 图回放**；当批次包含 `temperature > 0` 请求时自动走精确概率草稿采样 + 拒绝采样。
-> - 若线上全为贪心解码（`temperature=0`），也可将 `draft_sample_method` 设为 `"greedy"`。
-> - **投机深度调优**：延迟优先的 **C=1 场景推荐 `num_speculative_tokens=5`**；若业务长期处于 **64K C=2–4 并发，建议设为 `3`**（实测 64K C=2/C=4 系统吞吐较 `N=5` 再提升 `+4.9% / +3.1%`）。
-> - DFly 已兼容 `--async-scheduling`（输出逐 token 一致），但因 `use_async_spec_decode` 额外开销（见 4.0 节），当前阶段生产部署请显式保持 `--no-async-scheduling`。
+> - `draft_sample_method="probabilistic"` 会自动兼容两类请求：批次全为 `temperature=0` 时自动走 **DFly FULL DLC 图回放**；批次含 `temperature > 0` 请求时自动走精确概率草稿采样 + 拒绝采样。若业务全为贪心解码，也可设为 `"greedy"`。
+> - 若短/中上下文场景下希望释放 7.73 GiB/卡显存以容纳更多前缀缓存或更大 `--max-num-seqs`，可直接在上方环境变量中追加 `DLC_HY4_FP8_ENGRAM=1`（如需严格 256-token IndexPool 前缀隔离可再加 `DLC_HY4_FP8_INDEXPOOL=1`）。
 
-### 4.2 方案 B（高并发 C≥16 / 批处理推荐）：非投机 + 异步调度 + `O3` + FULL 图
+---
 
-**适用场景**：高并发在线流量（C≥16）、离线批量吞吐任务、以及高随机熵采样场景，峰值吞吐可达 **256–287 tok/s**。该模式无投机纠偏开销，推荐开启 `--async-scheduling` 并搭配 `DLC_SYN_COPY_ASYNC=O3` 启用真正异步 D2H。
+### 4.2 方案 B（短/中上下文高并发 C≥16、离线批量吞吐）
+
+**适用场景**：高并发在线流量（C≥16）、离线批量吞吐任务，以及极高温度/高随机熵生成场景（投机接受率偏低时），峰值吞吐可达 **256–287 tok/s**。该模式无投机纠偏开销，推荐开启 `--async-scheduling` 并搭配 `DLC_SYN_COPY_ASYNC=O3` 启用真正异步 D2H。
 
 ```bash
 cd /tmp
@@ -371,23 +392,173 @@ VLLM_PLUGINS=dlc,dlc_patches \
     --no-enable-log-requests
 ```
 
-### 4.3 方案 C（64K 超长上下文 + 95% 共享前缀缓存命中，C=1–4）
+> 若短/中上下文并发需进一步拉高（例如 `--max-num-seqs 64+`）或需扩大前缀缓存池，可叠加 `DLC_HY4_FP8_ENGRAM=1 DLC_HY4_FP8_KV=1 DLC_HY4_FP8_INDEXPOOL=1` 将 KV 容量扩大至 3.12×。
 
-针对 **64K 输入 + 512 输出 + 95% 共享前缀缓存命中（C=1–4）** 压力场景，推荐以 **方案 A（DFly `N=5` + `--no-async-scheduling`）** 为基础，禁用多模态编码器缓存以释放 KV 显存，并将 chunked prefill 预算调大至 `4096`（结合 P1/P2 全套 64K 融合核 `hy4_swa_prefill_576`、`hy4_dsa_prefill_group_union_576`、`hy4_dsa_shared_kv_q6_576`、`hy4_indexpool_select_topk_v2` 及 MoE Prefill Permute 显著降低 Prefill 与 Decode 耗时）：
+---
+
+### 4.3 方案 C1（64K 超长上下文极速低延迟档：BF16，C=1–4）
+
+**适用场景**：64K 输入 + 512 输出 + 高比例共享前缀（如 95% 缓存命中），并发集中在 **C=1–2（最高 C=4）** 且对单路延迟与首字耗时（TTFT）要求最严苛的场景。纯 BF16 零反量化开销，实测 **COLD 64K `27.37s`、WARM C=1 `9.60s（53.3 tok/s）`、C=2 `11.08s（92.4 tok/s）`、C=4 `19.90s（102.9 tok/s）`**；单机 GPU KV 容量 `174,230 tokens`（`2.62×` 64K）。
 
 ```bash
-# 在方案 A 基础上替换/追加以下参数（P2 后统一推荐 N=5；全并发均衡默认用 --no-async-scheduling + O2/O3；若追求极致单流 C=1 低延迟可改为 --async-scheduling + DLC_SYN_COPY_ASYNC=O3）：
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O2 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+DLC_DFLY_GRAPH=1 \
+DLC_DFLY_STATS=0 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
     --max-model-len 66560 \
     --max-num-batched-tokens 4096 \
     --max-num-seqs 4 \
     --gpu-memory-utilization 0.90 \
     --enable-prefix-caching \
-    --limit-mm-per-prompt '{"image":0,"video":0}'
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --no-async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
 ```
 
-> 若 64K 场景并发扩展至 C≥16（且不强依赖单路低延迟），可改为在 **方案 B（非投机 + `--async-scheduling` + `DLC_SYN_COPY_ASYNC=O3`）** 上叠加上述 64K 参数。
+---
 
-### 4.4 服务启动验证与 API 冒烟测试
+### 4.4 方案 C2（64K 超长上下文均衡省显存 + 前缀安全档：FP8 A+C 或 A，C=1–4）
+
+**适用场景**：64K 并发 C=1–4，既希望 **零 Prefill 降速（COLD 64K `27.3s`）**、又希望额外释放 **`7.73 GiB/卡` 模型显存** 以扩容 KV 缓存（`+27.5% ~ +38.5%`，64K 并发 `3.34× ~ 3.62×`），同时在多请求分叉共享前缀时**彻底消除 BF16 IndexPool 非 1024-token 边界覆盖隐患**（`DLC_HY4_FP8_INDEXPOOL=1` 实现 1:1 256-token 块隔离）。
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O2 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+DLC_DFLY_GRAPH=1 \
+DLC_DFLY_STATS=0 \
+DLC_HY4_FP8_ENGRAM=1 \
+DLC_HY4_FP8_INDEXPOOL=1 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 66560 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 4 \
+    --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching \
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --no-async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
+```
+
+> **微调选项**：
+> - 上述 **Pillar A+C (`1/0/1`)** 实测 KV 容量 `241,251 tokens`（`3.62×` 64K），COLD `27.32s`，WARM C=1 `49.9 tok/s` / C=2 `81.6 tok/s` / C=4 `98.8 tok/s`，且前缀隔离最严格；
+> - 若业务固定在 C=4 且追求该档最高吞吐，可去掉 `DLC_HY4_FP8_INDEXPOOL=1` 仅留 `DLC_HY4_FP8_ENGRAM=1`（**Pillar A `1/0/0`**），KV 容量 `222,020 tokens`（`3.34×` 64K），WARM C=4 达 **`105.0 tok/s`（反超全 BF16）**。
+
+---
+
+### 4.5 方案 D（64K–128K 超长上下文高并发 / 峰值吞吐首选：FP8 A+B+C，C=4–8+）
+
+**适用场景**：**多路独立 64K 长文本并发（C=4–8）**、**128K 超长上下文**，或希望最大化单机总吞吐的生产集群。三支柱全开（`1/1/1`）无需离线重转模型权重，单卡模型显存降至 `22.47 GiB`，GPU KV 容量暴增 **3.12× 至 `543,650 tokens / 4,721 blocks`（`8.17×` 64K 并发）**；实测 8 路 64K 同批零排队达 **`174.02 tok/s`（C=6 `143.01 tok/s`）**，64K 三针召回率 100%。
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O2 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+DLC_DFLY_GRAPH=1 \
+DLC_DFLY_STATS=0 \
+DLC_HY4_FP8_ENGRAM=1 \
+DLC_HY4_FP8_KV=1 \
+DLC_HY4_FP8_INDEXPOOL=1 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 66560 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 8 \
+    --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching \
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --no-async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --speculative-config '{"method":"dfly","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
+```
+
+> **扩展说明**：
+> - **128K 超长上下文**：只需将 `--max-model-len` 调至 `131072`（仍可轻松容纳 `4×` 128K 并发）；
+> - **开启 VL 图片/视频多模态**：去掉 `--limit-mm-per-prompt '{"image":0,"video":0}'` 即可（Pillar A+B+C 已完整通过图片 + 6 帧视频 3D MRoPE + 概率采样 + DFly FULL 图门禁验证）；
+> - **为什么单卡显存可放心用到 0.90**：FP8 Pillar A 释放 `7.73 GiB` 模型显存后，KV 池在 `0.90` 利用率下即可达 `33.20 GiB/卡`（543K tokens）。
+
+---
+
+### 4.6 方案 E（64K–128K 超长上下文超高并发批处理：非投机 + FP8 A+B+C，C≥16）
+
+**适用场景**：长上下文离线批量抽取/摘要/评测等 **C≥16 超高并发** 吞吐优先场景（不强依赖单路低延迟，且无需 DFly 草稿权重）。
+
+```bash
+cd /tmp
+VLLM_USE_DLC_COL_MAJOR_MATMUL=1 \
+DLC_SYN_GRAPH_CACHE=1 \
+DLC_SYN_COPY_ASYNC=O3 \
+DLC_SYN_URING=0 \
+DLCCL_ORDERED_BF16_ALLREDUCE=1 \
+DLC_HY4_FP8_ENGRAM=1 \
+DLC_HY4_FP8_KV=1 \
+DLC_HY4_FP8_INDEXPOOL=1 \
+PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+VLLM_PLUGINS=dlc,dlc_patches \
+/root/workspace/.venv/bin/vllm serve /data/models/Hy4-flash-Mix \
+    --served-model-name Hy4-flash-Mix \
+    --trust-remote-code \
+    --dtype bfloat16 \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --max-model-len 66560 \
+    --max-num-batched-tokens 4096 \
+    --max-num-seqs 16 \
+    --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching \
+    --limit-mm-per-prompt '{"image":0,"video":0}' \
+    --async-scheduling \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --host 0.0.0.0 \
+    --port 8000 \
+    --no-enable-log-requests
+```
+
+---
+
+### 4.7 服务启动验证与 API 冒烟测试
 
 启动约需 ~2.5 分钟（权重加载 ~110s + DLC 图捕获 ~2–4s），出现 `Application startup complete` 后执行：
 
@@ -485,18 +656,29 @@ PY=/root/workspace/.venv/bin/python
 | `smoke_dfly_vl_prob.py` | **综合验收**：DFly-5 + FULL 图 + VL 图片/前缀缓存/对话/视频 + 概率采样（`T=0.7, top_p=0.9`）+ 贪心/随机混合批 + VL 概率采样 | 同步：`$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py`<br>融合异步：`DLC_SYN_COPY_ASYNC=O3 DFLY_ASYNC=1 $PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py` | 同步与融合异步 `O3` 均须全部断言通过并打印 `SMOKE_DFLY_VL_PROB_PASSED`（含 3D M-RoPE 零竞态核验） |
 | `smoke_longctx.py` | 长上下文稀疏 DSA（4K / 8K / 16K / 32K，覆盖 P2-1B `>=20K` 路由） | `$PY -B /root/workspace/work-tests/hy4-flash/smoke_longctx.py --lengths 4096,8192,16384,32768 --max-model-len 36864 --max-num-batched-tokens 4096 --max-tokens 4` | 4K `~1.84s` / 8K `~3.57s` / 16K `~7.32s` / 32K `~15.44s`（最高 `~2,295 prefill tok/s`）；末尾打印 `DONE` |
 
-### 5.3 跨模型零回归检查（GLM 组件测试）
+### 5.3 FP8 专题门禁与跨模型零回归检查
 
-如修改了共享算子库或 `vllm-cl` 公共代码，建议在单卡空闲时跑一次 GLM 组件回归（耗时 ~1 分钟）：
+如启用了 FP8 组合（方案 C2 / D / E）或修改了 KV 布局与共享算子库，建议执行以下两项验收：
 
-```bash
-cd /root/workspace/vllm-cl
-PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
-VLLM_PLUGINS=dlc,dlc_patches \
-/root/workspace/.venv/bin/pytest -q tests/test_glm5*.py tests/test_punica_dlc.py
-```
-
-预期基线：**409 passed, 11 skipped**（其中上游新合入的 `test_punica_dlc.py` 2/2 通过；仅含 3 个既有上游 MHC post BF16 1–2 ULP 逐位比对差异，无新增失败）。
+1. **FP8 全功能 Smoke 验收**（在 5.1 节公共环境变量基础上追加 `export DLC_HY4_FP8_ENGRAM=1 DLC_HY4_FP8_KV=1 DLC_HY4_FP8_INDEXPOOL=1`）：
+   - `$PY -B /root/workspace/work-tests/hy4-flash/smoke_dfly_vl_prob.py` → 须打印 `SMOKE_DFLY_VL_PROB_PASSED`（含 VL 图片 + 6 帧视频 3D MRoPE + 概率采样 + DFly FULL 图）；
+   - `$PY -B /root/workspace/work-tests/hy4-flash/smoke_graph.py` → 非投机 FULL 图 + Prefix Cache + 混合批通过；
+   - `$PY -B /root/workspace/work-tests/hy4-flash/smoke_longctx.py --lengths 4096,8192,16384,32768 --max-model-len 36864 --max-num-batched-tokens 1024 --max-tokens 4` → 4K–32K 分块 Prefill 全通过。
+2. **纯 CPU 布局与跨模型隔离单测（无需占卡，耗时 ~50 秒）**：
+   ```bash
+   cd /root/workspace/vllm-cl
+   PYTHONPATH=/root/workspace/vllm:/root/workspace/vllm-cl \
+   VLLM_PLUGINS=dlc,dlc_patches \
+   /root/workspace/.venv/bin/pytest -q \
+     tests/test_hy4_fp8_cache_layout.py \
+     tests/test_group_owned_zeroing.py \
+     tests/test_kpool_*.py \
+     tests/test_glm5_kv_grouping_dlc.py \
+     tests/test_glm5_kpool_*.py \
+     tests/test_glm53_*.py \
+     tests/test_mla_indexer_graph_buffer.py
+   ```
+   预期基线：**442 passed, 0 failed**（Hy4 FP8 布局、GLM5/GLM5.3 分组与 KPool 隔离全部零回归）。
 
 ---
 
@@ -812,6 +994,7 @@ VLLM_PLUGINS=dlc,dlc_patches \
 - 单独关闭 P0/P1 新增优化：`DLC_HY4_SWA_GLOBAL_CACHE=0` / `DLC_HY4_FAST_ROUTER=0` / `DLC_HY4_FUSED_DFLY_EH=0` / `DLC_HY4_GLOBAL_INDEXPOOL=0` / `DLC_HY4_FUSED_IHC_BOUNDARY=0` / `DLC_HY4_FUSED_DFLY_PREP=0` / `DLC_HY4_FLASH_SWA_PREFILL=0`
 - 单独关闭 P2 新增优化：`DLC_HY4_FAST_SPEC_PREP=0` / `DLC_HY4_DFLY_GRAPH_PREP=0` / `DLC_HY4_DFLY_SHARED_KV=0` / `DLC_HY4_DSA_MULTI_QUERY=0` / `DLC_HY4_INDEXPOOL_V2=0` / `DLC_HY4_MOE_PREFILL_PERMUTE=0` / `DLC_HY4_FUSED_ASYNC_SPEC=0`
 - 单独关闭 P3 新增优化：`DLC_HY4_FUSED_SANDWICH_IHC=0` / `DLC_HY4_ENGRAM_HASH_V2=0` / `DLC_HY4_ASYNC_PREFILL_CPU_ENGRAM=0` / `DLC_HY4_MERGE_ASYNC_D2H=0` / `DLC_HY4_DSA_BITMAP_UNION=0` / `DLC_HY4_FUSED_MLA_QKV_NORM=0` / `DLC_HY4_FUSED_SIGMOID_GATE_MUL=0` / `DLC_HY4_CACHE_POS_I32=0`
+- 单独关闭 P4 新增优化：`DLC_HY4_DSA_VERIFY_SPLITKV=0` / `DLC_HY4_FLASH_SWA_DECODE=0` / `DLC_HY4_MLA_Q_ABSORB_CAT=0` / `DLC_HY4_SYNC_SPEC_PREPARE=0` / `DLC_HY4_GREEDY_LOCAL_ARGMAX=0` / `DLC_HY4_DFLY_BF16_LM_HEAD=0` / `DLC_HY4_AR_IHC_FUSE=0`
 - 单独关闭 FP8 专题开关（默认全 `0`）：`DLC_HY4_FP8_ENGRAM=0` / `DLC_HY4_FP8_KV=0` / `DLC_HY4_FP8_INDEXPOOL=0`
 - 关闭 DFly 投机解码：去掉 `--speculative-config`
 - 算子库紧急回退：
