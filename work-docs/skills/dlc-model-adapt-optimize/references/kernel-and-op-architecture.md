@@ -84,3 +84,5 @@ Chipltech TYD 关键硬件参数（设计核前必须先算账）：
    - `DLC_SYN_COPY_ASYNC=O2` 下每次独立小张量 `.copy_()` H2D 均有 `0.5–1.1 ms` 同步往返开销，应将同一步的元数据打包为单次 int32 H2D + 1 个设备端解包核（如 `hy4_sync_spec_prepare`）；
    - TYD 单次 HBM DMA 描述符固定开销约 `~0.58 µs`，超过数百次 6 KB 随机页内小 DMA 会慢于 3 MB 顺序流式读，此时优先用 **双 XYS Split-KV + CMEM 在线合并** 折半 HBM 流量。
 5. **融合小包 `AllReduce + 后处理` 2-hop CMEM 范式**：利用 `[28 MiB, 31 MiB)` 独立 CMEM 槽与 `340..419` 独占同步标志（绕开 DLCCL `[0, 28 MiB)` 与 31 MiB `GARBAGE`），通过 `c10::dlc::GetDeviceMinorById` 传递 `device_ids_vec`（零 `pytorch` 改动）；由 XYS0 发起 3 路组内 `rdma_h2c_raw` 并与双 XYS 的 HBM 权重/残差预取 100% 重叠，组内按固定物理序 `0,1,2,3` FP32 累加、组间 `selfPhys ^ 4` 对称相加，无需退出 `sync_all_devices` 即可满足严格因果无竞态且跨 8 卡 **0 比特差**；注意在 PyTorch `nn.Module` 上缓存跨层目标模块引用时必须用 1-tuple（如 `_dlc_ar_consumer_ref = (boundary,)`），避免触发 `_modules` 子模块循环导致权重加载 `named_parameters` 漏参。
+
+> 完整通算融合三层范式、CMEM/SyncFlag 隔离表、因果无竞态证明与 5 级验证漏斗详见：[`work-docs/hy4-flash/TYD通算融合开发指南与AR_iHC实践_2026-12-29.md`](../../../hy4-flash/TYD通算融合开发指南与AR_iHC实践_2026-12-29.md)。
