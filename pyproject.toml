@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.10"
 dependencies = [
     "cmake==3.26.1",
+    "modelscope>=1.40.3",
     "numpy==1.26.4",
     "pip>=26.2.1",
     "pybind11>=3.1.0",
