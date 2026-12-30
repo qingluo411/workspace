@@ -26,3 +26,29 @@ class BoundedReplayScheduler(ReplayScheduler):
         return super()._reserve_prefill_lookahead(
             request, num_computed_tokens, min(cap, num_new_tokens)
         )
+
+
+class AlignedFixedScheduler(BoundedReplayScheduler):
+    """One newly admitted prompt, fixed cap, simultaneous decodes."""
+
+    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+        from m5_chunks import aligned_count
+
+        n = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens
+        )
+        return aligned_count(
+            num_computed_tokens,
+            n,
+            request.num_prompt_tokens,
+            self.scheduler_config.long_prefill_token_threshold,
+        )
+
+
+class AlignedMixedScheduler(AlignedFixedScheduler):
+    """Keep V1 continuous admission to isolate the alignment effect."""
+
+    def schedule(self, throttle_prefills=False):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        return Scheduler.schedule(self, throttle_prefills=throttle_prefills)

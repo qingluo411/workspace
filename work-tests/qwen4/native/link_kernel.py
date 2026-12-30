@@ -59,7 +59,7 @@ def inspect(path):
 
 
 def link(build, stock, mode="gdn"):
-    if mode not in ("fixed-moe", "gdn", "hc", "perf", "mix", "inject"):
+    if mode not in ("fixed-moe", "gdn", "experts", "hc", "perf", "mix", "inject"):
         raise ValueError(mode)
     names = {
         "gdn": ("qwen4_gdn128",),
@@ -73,6 +73,7 @@ def link(build, stock, mode="gdn"):
         "mix": ("vllm_fused_moe_bf16_index_shuffle", "qwen4_hc_norm", "qwen4_hc_mix"),
         "perf": ("vllm_fused_moe_bf16_index_shuffle", "qwen4_hc_norm"),
         "fixed-moe": ("vllm_fused_moe_bf16_index_shuffle",),
+        "experts": ("qwen4_parts", "qwen4_finish", "qwen4_gdn128", "qwen4_ties"),
     }[mode]
     entry = "dlc_src/CMakeFiles/custom_dlc_perf_lib.dir/entry_points.cpp.o"
     cmd = subprocess.check_output(

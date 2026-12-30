@@ -29,8 +29,19 @@ if [[ -n ${Q_M5_STUDY:-} ]]; then
   esac
 fi
 if [[ ${Q_REPLAY_SCHEDULER:-0} == 1 ]]; then export PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
+if [[ -n ${Q_M5_ALIGNMENT:-} ]]; then
+  export PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
+fi
 if [[ ${Q_TRACE:-0} == 1 ]]; then export QWEN4_TRACE_DIR="$run/layers" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"; fi
 mkdir "$run"
+if [[ ${Q_M5_OBSERVE:-0} == 1 ]]; then
+  [[ ${Q_M5_STUDY:-} == candidate && ,${Q_M5_FLAGS:-}, == *,parts,* ]] || { echo 'Observe independent partial-output candidates only'; exit 2; }
+  mkdir "$run/observed"
+fi
+if [[ -n ${Q_M5_ALIGNMENT:-} ]]; then
+  cp "$WS/work-tests/qwen4/"{m5_chunks,replay_scheduler,smoke}.py "$run/"
+  (cd "$run" && sha256sum m5_chunks.py replay_scheduler.py smoke.py > alignment.sha256)
+fi
 if [[ ${Q_FORCED:-0} == 1 ]]; then
   export Q_FORCED_DIR="$run/scores" PYTHONPATH="$PYTHONPATH:$WS/work-tests/qwen4"
   mkdir "$Q_FORCED_DIR"
@@ -203,8 +214,18 @@ if [[ -n ${Q_M5_STUDY:-} ]]; then
   fi
   cp "$WS/work-tests/qwen4/patches/m5-study.patch" "$run/"
   cp "$WS/work-tests/qwen4/m5_device.py" "$run/instrumented/vllm_cl/qwen4/"
+  if [[ ,${Q_M5_FLAGS:-}, == *,parts,* ]]; then
+    expert_build=${Q_M5_KERNEL:-${Q_NATIVE_GDN:-}}
+    [[ -n $expert_build && -s "$expert_build/binding/qwen4_experts.so" ]] || { echo 'Missing TP4 expert binding'; exit 2; }
+    cp "$WS/work-tests/qwen4/m5_tp.py" "$run/instrumented/vllm_cl/qwen4/"
+    if [[ ${Q_M5_OBSERVE:-0} == 1 ]]; then
+      cp "$WS/work-tests/qwen4/m5_observe.py" "$run/instrumented/vllm_cl/qwen4/"
+      cp "$WS/work-tests/qwen4/forced_decode.py" "$run/instrumented/"
+    fi
+    sha256sum "$run/instrumented/vllm_cl/qwen4/m5_tp.py" "$expert_build/binding/qwen4_experts.so" > "$run/parts.sha256"
+  fi
   patch --batch --fuzz=0 -p1 -d "$run/instrumented" < "$run/m5-study.patch"
-  sha256sum "$run/instrumented/vllm_cl/qwen4/"{text,m5_device}.py "$run/m5-study.patch" > "$run/m5.sha256"
+  sha256sum "$run"/instrumented/vllm_cl/qwen4/*.py "$run/m5-study.patch" > "$run/m5.sha256"
   if [[ $Q_M5_STUDY == trace || ,${Q_M5_FLAGS:-}, == *,audit,* ]]; then
     export Q_TRACE_BINDING="${Q_TRACE_BINDING:-$Q/diagnostics/qwen4_diagnostic.so}"
     sha256sum "$Q_TRACE_BINDING" > "$run/trace-binding.sha256"

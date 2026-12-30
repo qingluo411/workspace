@@ -503,7 +503,7 @@ def install(wrapper, cfg):
     rank = get_tensor_model_parallel_rank()
     if os.getenv("Q_M5_SITE") and mode != "route":
         raise ValueError("reference branch substitution requires route diagnostics")
-    if os.getenv("Q_M5_KERNEL"):
+    if os.getenv("Q_M5_KERNEL") or os.getenv("Q_NATIVE_GDN"):
         expected = Path(os.environ["CUSTOM_KERNEL_PATH"]) / "libcustom_dlc_perf_lib.so"
 
         def checked(module, args, result):
@@ -520,9 +520,29 @@ def install(wrapper, cfg):
         probe = wrapper.model.layers[0].mlp.register_forward_hook(checked)
     study = Study(wrapper.model, rank, root, mode) if mode != "candidate" else None
     flags = set(filter(None, os.getenv("Q_M5_FLAGS", "").split(",")))
-    invalid = flags - {"split", "gate32", "norm", "audit", "conv", "mean", "rsqrt"}
+    invalid = flags - {
+        "split",
+        "gate32",
+        "norm",
+        "audit",
+        "conv",
+        "mean",
+        "rsqrt",
+        "parts",
+        "shared",
+    }
     if invalid:
         raise ValueError(invalid)
+    if "shared" in flags and "parts" not in flags:
+        raise ValueError("replicated shared expert needs the partial-output path")
+    if "parts" in flags:
+        if mode != "candidate" or flags & {"split", "gate32", "audit"}:
+            raise ValueError(
+                "TP4 partials require BF16 gates and independent execution"
+            )
+        from .m5_tp import install as install_parts
+
+        install_parts(wrapper.model, cfg, "shared" in flags)
     if flags:
         options(wrapper.model, flags)
     if mode == "candidate":

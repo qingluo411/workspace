@@ -14,6 +14,8 @@ git -C "$WS/DLC_Custom_Kernel" archive "$rev" | tar -xf - -C src
 mode=${2:-fixed}
 case $mode in
   fixed) changes=(padding fixed) ;;
+  activation) changes=(padding activation) ;;
+  activation-fixed) changes=(padding fixed activation) ;;
   padding) changes=(padding) ;;
   partition) changes=(fixed) ;;
   *) echo "unknown build: $mode" >&2; exit 2 ;;

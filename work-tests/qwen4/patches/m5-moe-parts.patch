@@ -1,0 +1,11 @@
+--- a/dlc_kernels/moe/vllm_fused_moe.hpp
++++ b/dlc_kernels/moe/vllm_fused_moe.hpp
+@@ -1932,6 +1932,7 @@
+                     } else {
+-                        if (!apply_rtw_on_input) {
++                        // Mode 4 exposes each expert's unweighted FP32 TP partial.
++                        if (!apply_rtw_on_input && activation_mode != 4) {
+                             mul_expert_weights(out_final, align_bz, batch_size, hidden_size, expert_weights);
+                         }
+                         VMEM2HBM_col2row_align(out_final, output_HBM, align_bz, batch_size, ALIGN128(hidden_size), ALIGN128(hidden_size));
+                     }

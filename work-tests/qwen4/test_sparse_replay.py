@@ -303,14 +303,16 @@ def test_tile_addresses_match_row_offsets_for_every_live_and_unused_page(bs, vs)
         sparse_replay.page_offsets(table, ends, 5000, bs + 1, vs, tiles=True)
 
 
-@pytest.mark.parametrize("capacity", (8192, 16384, 32768))
+@pytest.mark.parametrize("capacity", (8192, 16384, 32768, 65536))
 def test_long_graph_exact_groups_page_edges_and_reorder(monkeypatch, capacity):
     monkeypatch.setenv("QWEN4_TILE_GATHER", "1")
     monkeypatch.setenv("QWEN4_BATCHED_QSA", "1")
     b = SparseReplay([3], 2, "cpu", capacity=capacity)
     count = capacity // 256
-    assert b.table.shape == (2, count) and b.batched
-    assert b.bases.flatten().tolist() == [0, capacity]
+    assert b.table.shape == (2, count)
+    assert b.batched == (2 * capacity <= 65536)
+    if b.batched:
+        assert b.bases.flatten().tolist() == [0, capacity]
     assert b.offsets[3].shape == (2, count * 2)
     for starts in ([capacity - 1, 4096], [4096, capacity - 1]):
         _, _, expected, raw = prepare(b, starts)
@@ -319,7 +321,8 @@ def test_long_graph_exact_groups_page_edges_and_reorder(monkeypatch, capacity):
             size = (start + 1) // 4
             assert torch.equal(actual[i, :size], expected[i])
             assert b.live_pages[i].sum() == start // 256 + 1
-            assert b.limits[i].item() == start + 1
+            if b.batched:
+                assert b.limits[i].item() == start + 1
     pages = torch.arange(count, 0, -1, dtype=torch.int32)[None]
     ends = torch.tensor([capacity], dtype=torch.int32)
     result = sparse_replay.page_offsets(
@@ -354,6 +357,11 @@ def test_sparse_capacity_matches_device_and_engine(monkeypatch):
         sparse_replay.graph_capacity(cfg)
     monkeypatch.setenv("QWEN4_TILE_GATHER", "1")
     assert sparse_replay.graph_capacity(cfg) == 32768
+    monkeypatch.setenv("QWEN4_SPARSE_GRAPH_MAX", "65536")
+    with pytest.raises(ValueError, match="fit"):
+        sparse_replay.graph_capacity(cfg)
+    cfg.model_config.max_model_len = 65536
+    assert sparse_replay.graph_capacity(cfg) == 65536
     cfg.model_config.max_model_len = 4096
     with pytest.raises(ValueError, match="fit"):
         sparse_replay.graph_capacity(cfg)

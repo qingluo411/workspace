@@ -28,6 +28,28 @@ def main():
         cases = json.loads(args.cases.read_text())
         args.inputs = [cases[i]["ids"] for i in args.indices]
     replay_schedule = os.getenv("Q_REPLAY_SCHEDULER") == "1"
+    alignment = os.getenv("Q_M5_ALIGNMENT")
+    if alignment:
+        from m5_chunks import settings
+
+        if (
+            args.prefix
+            or replay_schedule
+            or any(
+                os.getenv(k)
+                for k in (
+                    "Q_MTP",
+                    "Q_ASYNC",
+                    "Q_MEDIA",
+                    "Q_GRAPH",
+                    "Q_NO_CAPTURE",
+                    "Q_STRICT_ROWS",
+                    "Q_FIXED",
+                )
+            )
+        ):
+            raise ValueError("Use isolated synchronous eager text for aligned prefill")
+        aligned = settings(alignment, args.budget, args.max_seqs)
     if replay_schedule and (
         args.prefix
         or os.getenv("Q_MTP")
@@ -63,7 +85,9 @@ def main():
         max_num_batched_tokens=args.budget,
         max_num_seqs=args.max_seqs,
         **(
-            {
+            aligned
+            if alignment
+            else {
                 "scheduler_cls": "replay_scheduler.BoundedReplayScheduler"
                 if os.getenv("Q_STRICT_ROWS") == "1"
                 else "replay_scheduler.ReplayScheduler"

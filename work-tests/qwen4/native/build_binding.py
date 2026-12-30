@@ -15,6 +15,7 @@ def build(dest, name="qwen4_gdn"):
     source = {
         "qwen4_gdn": "launcher.cpp",
         "qwen4_hc": "hc_launcher.cpp",
+        "qwen4_experts": "expert_launcher.cpp",
     }[name]
     include = Path("/usr/local/chipltech/synapse/include")
     load(
@@ -43,6 +44,8 @@ def build(dest, name="qwen4_gdn"):
             + (["qwen4_hc::mix"] if mix else [])
             + (["qwen4_hc::inject"] if inject else [])
         )
+        if name == "qwen4_hc"
+        else ["qwen4_experts::parts", "qwen4_experts::finish", "qwen4_experts::ties"]
     ):
         assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "DLC")
         print("Registered", op)

@@ -1,0 +1,28 @@
+--- a/dlc_kernels/moe/vllm_fused_moe.hpp
++++ b/dlc_kernels/moe/vllm_fused_moe.hpp
+@@ -1435,4 +1435,13 @@
+ inline float8_128 mlp_activation_and_mul_impl(float8_128 front, float8_128 back, int activation_mode,
+                                               float swiglu_limit) {
++    // Private local mode selected only by the Qwen4 TP4 caller.
++    // Round gate and up at the output of linear, and SiLU before multiplying.
++    if (activation_mode == 4) {
++        int8_128 pair = float_to_bfloat16(front, back);
++        float8_128 gate = bfloat16_to_float(unpack_16b(pair, 1));
++        float8_128 up = bfloat16_to_float(unpack_16b(pair, 0));
++        int8_128 act = float_to_bfloat16(v_u32_move_f(0.0f), silu_impl(gate));
++        return v_f32_mul_b(bfloat16_to_float(unpack_16b(act, 0)), up);
++    }
+     if (activation_mode == static_cast<int>(MLPActivationMode::Gelu)) {
+         return v_f32_mul_b(gelu_impl(front), back);
+--- a/dlc_kernels/moe/vllm_fused_moe_index_shuffle_impl.hpp
++++ b/dlc_kernels/moe/vllm_fused_moe_index_shuffle_impl.hpp
+@@ -352,4 +352,9 @@
+     // Print("scatter_on_cmem = %d\n", scatter_on_cmem);
+     // Execute batch fused expert computation (includes W1 gating, activation, W2 projection)
++    if (num_experts == 256 && global_num_experts == 256 && topk == 8 &&
++        hidden_size == 2048 && intermediate_size == 128 && activation_mode == 0 &&
++        !apply_rtw_on_input && !enable_bias && !use_group_topk && score_func_mode == 0) {
++        activation_mode = 4;
++    }
+     batch_fused_experts<Layout>(mem, hidden_states, w1, w2, gathered_output, expert_size_smem, expert_offsets,
+                         batch_expert_size_smem, num_batch, shuffle_bz, token_idx_hbm, token_weight_hbm,

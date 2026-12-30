@@ -55,6 +55,14 @@ class Teacher(LogitsProcessor):
         return logits
 
 
+def flush_observations(model):
+    observer = model.model._m5_observer
+    pending = sorted(observer.history)
+    for ident in pending:
+        observer.flush(ident)
+    return observer.rank, pending
+
+
 def run(model, args):
     from vllm import SamplingParams
 
@@ -80,6 +88,10 @@ def run(model, args):
                 )
             )
         outs = model.generate(prompts, parameters, use_tqdm=False)
+        if os.getenv("Q_M5_OBSERVE") == "1":
+            seen = dict(model.apply_model(flush_observations))
+            if seen != {r: selected[offset : offset + width] for r in range(4)}:
+                raise ValueError(f"wrong observer rows {seen}")
         for row, (name, targets) in zip(outs, plans, strict=True):
             assert list(row.outputs[0].token_ids) == targets, name
             path = Path(os.environ["Q_FORCED_DIR"])
